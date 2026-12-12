@@ -1,0 +1,20 @@
+[package]
+name = "bdsp_coop"
+version = "0.2.0"
+edition = "2018"
+
+[package.metadata.skyline]
+titleid = "0100000011D90000"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+skyline = { git = "https://github.com/ultimate-research/skyline-rs.git" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = true

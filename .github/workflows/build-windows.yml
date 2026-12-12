@@ -1,0 +1,44 @@
+name: build-windows
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install pytest
+      - run: pytest -q relay/tests helper/tests
+  windows-exe:
+    runs-on: windows-latest
+    needs: test
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install pyinstaller
+      - name: PyInstaller
+        run: >
+          pyinstaller --noconfirm --clean --onefile --windowed --name BDSPCoop
+          --paths relay --hidden-import relay_server
+          --add-data "helper/payload;payload" helper/bdsp_coop_setup.py
+      - name: Check bundle
+        shell: pwsh
+        run: |
+          if (-not (Test-Path dist\BDSPCoop.exe)) { exit 1 }
+          python -c "import sys; sys.path[:0]=['relay','helper']; import bdsp_coop_setup as s; print(s.lan_ip(), s.ryujinx_dir())"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BDSPCoop-windows
+          path: dist/BDSPCoop.exe
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/BDSPCoop.exe
