@@ -194,3 +194,20 @@ Not started (planned after v0.3 is boot-tested).
 - libbdsp_coop.nro (plugin/src/sdmount.rs) mounts "sd" itself at the start of #[skyline::main]. That runs from the MountRom hook, after SetAllocator, so it is safe. It then reads sd:/bdsp_coop.ini and falls back to rom:/bdsp_coop.ini, which the installer always writes into the mod's romfs folder with identical contents. If the mount fails, the plugin logs the error code and still runs. The Guest log now shows "[bdsp_coop] v0.3.2 loading" and "[bdsp_coop] config loaded from sd:/bdsp_coop.ini" (or rom:).
 - Nothing else in subsdk9 runs fs or socket code before nnMain. In plugin main, the code runs in this order: sd mount → install_hooks (fixed RVAs) → load_config (returns None instead of panicking if neither ini exists) → sockinit → network thread.
 
+
+
+---
+# v0.3.3 hotfix — InvalidCoreId when Skyline starts its plugin-loader thread
+
+**Symptom (Connor's v0.3.2 run):** boot now reaches nnMain (sockets and the nn::fs allocator are fine). Then "KernelSvc CreateThread = **InvalidCoreId**" and ResultErrApplicationAborted (2162-0001). The stack goes nn::os::CreateThread ← **subsdk9+0xBF7C** ← nn::init::Start.
+
+**Cause (disassembly):** 0xBF7C is the return address of the nn::os::CreateThread call at 0xBF78. That call is inside SafeTaskQueue::startThread(prio w1, core w2, stack x3) at 0xBF10, which passes w2 straight through as the ideal core (w6). Its only caller is Skyline's nn::fs::MountRom hook, at 0x590. It runs "mov x3,#0x10000; mov w2,#3; mov w1,#0x14" at 0x580..0x588, i.e. **ideal core 3**. Upstream Skyline is written for Smash-like titles that have core 3. BDSP's main.npdm only grants cores **0-2**, so the svc rejects core 3. The task-queue thread is the one that runs the plugin loader, and it is created right when the game mounts romfs. The thread's work is what Skyline waits for with WaitEvent.
+
+**Fix:** subsdk9 patch (tools/patch_subsdk9.py, REPLACE table): the instruction at text 0x584 changes from "mov w2,#3" (62008052) to "mov w2,#2" (42008052), so the loader thread runs on core 2. The patch checks the original bytes. subsdk9 now differs from upstream by 4 NOPs plus this one word.
+
+**CreateThread audit (all 3 call sites in subsdk9):** 0x5208 in start_listen_thread, core 0 (the call at 0x834 is NOPed anyway); 0x54A8 in Logger::StartThread, core 0 (valid; it ran fine in v0.3.2: "[DualLogger] Logger initialized"); 0xBF78 as described above (fixed). There are no SetThreadCoreMask or SetThreadIdealCore calls.
+
+**Plugin load path:** Skyline's MountRom hook records g_RomMountStr = path + ":/" and the plugin manager (0x6FC0) builds <g_RomMountStr>"skyline/plugins" → **rom:/skyline/plugins**. It calls nn::ro::Initialize, then enumerates and reads each .nro with nn::fs (OpenDirectory, OpenFile and so on). The only other subsdk9 strings with a mount name are "rom:/" (initial value) and ":/" (suffix); there is no "sd:" use. So loading libbdsp_coop.nro needs **no SD mount and no main.npdm change**; the installer puts the .nro at romfs/skyline/plugins/. "sd:" matters only for our optional ini, which falls back to rom:.
+
+**std::thread::spawn:** in this toolchain, std threads go through pthread_create in the game's own libc (nnSdk). That layer's default ideal core can't be verified here because we don't have the nnSdk binary. To rule out a repeat of InvalidCoreId, **the plugin no longer creates any threads**. net.rs is now a non-blocking UDP client that net::pump() drives from the real player's OnUpdate (after coop::tick) on the Unity main thread. The built .nro no longer imports pthread_create or nn::os::CreateThread (a test checks this). Trade-off: network traffic only flows while the field player is updating. During battles or other scenes the client stops pinging for a while, and the relay may time the player out after 10 s. The plugin re-joins on its own (12 s relay-silence rule), and gifts, trades and warps are refused in battle anyway.
+

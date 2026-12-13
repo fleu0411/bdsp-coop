@@ -18,6 +18,7 @@ unsafe fn fpe_on_update(this: Ptr, dt: f32, method: *const u8) {
     if this.is_null() || this != game::active_field_player() { return; }
     remote::local_tick(this, dt);
     coop::tick(this, game::zone_id());
+    net::pump();
 }
 
 #[skyline::hook(offset = rva::FPE_ON_LATE_UPDATE)]
@@ -52,7 +53,7 @@ unsafe fn fm_encount_start(this: Ptr, kind: i32, tr1: i32, tr2: i32, method: *co
 
 #[skyline::main(name = "bdsp_coop")]
 pub fn main() {
-    println!("[bdsp_coop] v0.3.2 loading (BDSP build F87FC607)");
+    println!("[bdsp_coop] v0.3.3 loading (BDSP build F87FC607)");
     *net::SHARED.lock().unwrap() = Some(net::Shared::new());
     skyline::install_hooks!(fpe_on_update, fpe_on_late_update, fc_unload_field, fm_on_scene_change, fm_on_zone_change, fm_encount_start);
     sdmount::mount_sd();
@@ -60,7 +61,7 @@ pub fn main() {
         Some(cfg) => {
             remote::RENDER.store(cfg.render, std::sync::atomic::Ordering::Relaxed);
             // Sex is read later by the game; the relay only uses it for display.
-            if sockinit::init() { std::thread::spawn(move || net::run(cfg, 0, 0)); }
+            if sockinit::init() { net::start(cfg, 0, 0); }
         }
         None => println!("[bdsp_coop] no sd:/bdsp_coop.ini or rom:/bdsp_coop.ini; networking disabled"),
     }

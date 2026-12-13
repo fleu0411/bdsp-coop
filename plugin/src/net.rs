@@ -104,18 +104,39 @@ fn encode_reply(r: &Reply, slot: u8, room: &str) -> Vec<u8> {
 
 fn push_cmd(c: Cmd) { if let Ok(mut g) = SHARED.lock() { if let Some(s) = g.as_mut() { if s.cmds.len() < 16 { s.cmds.push(c); } } } }
 
-pub fn run(cfg: Config, avatar: u8, sex: u8) {
-    let sock = match UdpSocket::bind("0.0.0.0:0") { Ok(s) => s, Err(e) => { println!("[bdsp_coop] socket bind failed: {:?}", e); return; } };
-    if let Err(e) = sock.connect(&cfg.server) { println!("[bdsp_coop] bad server {}: {:?}", cfg.server, e); return; }
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(15)));
-    println!("[bdsp_coop] connecting to {} room {}", cfg.server, cfg.room);
-    let mut slot: u8 = 0xFF; let mut seq: u32 = 0;
-    let mut last_hello = Instant::now() - Duration::from_secs(5);
-    let mut last_send = Instant::now(); let mut last_ping = Instant::now(); let mut last_rx = Instant::now();
-    let mut last_party: Option<([PartyEntry; 6], u8, u8)> = None; let mut last_status: Option<Status> = None;
-    let mut last_info = Instant::now() - Duration::from_secs(5);
-    let mut buf = [0u8; 1024];
-    loop {
+/// v0.3.3: no network thread. Skyline-rs std threads go through the game's pthread layer, whose ideal
+/// core could not be verified for BDSP (cores 0-2 only). So the client is a non-blocking socket that
+/// the main thread pumps once per frame from the real player's OnUpdate (after coop::tick).
+pub struct Client {
+    sock: UdpSocket, cfg: Config, avatar: u8, sex: u8, slot: u8, seq: u32,
+    last_hello: Instant, last_send: Instant, last_ping: Instant, last_rx: Instant,
+    last_party: Option<([PartyEntry; 6], u8, u8)>, last_status: Option<Status>, last_info: Instant, buf: [u8; 1024],
+}
+static mut CLIENT: Option<Client> = None;
+
+pub fn start(cfg: Config, avatar: u8, sex: u8) -> bool {
+    let sock = match UdpSocket::bind("0.0.0.0:0") { Ok(s) => s, Err(e) => { println!("[bdsp_coop] socket bind failed: {:?}", e); return false; } };
+    if let Err(e) = sock.connect(&cfg.server) { println!("[bdsp_coop] bad server {}: {:?}", cfg.server, e); return false; }
+    if let Err(e) = sock.set_nonblocking(true) { println!("[bdsp_coop] set_nonblocking failed: {:?}", e); return false; }
+    println!("[bdsp_coop] connecting to {} room {} (main-thread pump, no extra threads)", cfg.server, cfg.room);
+    let now = Instant::now();
+    unsafe { *core::ptr::addr_of_mut!(CLIENT) = Some(Client { sock, cfg, avatar, sex, slot: 0xFF, seq: 0, last_hello: now - Duration::from_secs(5),
+        last_send: now, last_ping: now, last_rx: now, last_party: None, last_status: None, last_info: now - Duration::from_secs(5), buf: [0u8; 1024] }); }
+    true
+}
+
+/// Main thread only (called once per frame from FieldPlayerEntity::OnUpdate).
+pub fn pump() {
+    unsafe { if let Some(c) = (*core::ptr::addr_of_mut!(CLIENT)).as_mut() { c.step(); } }
+}
+
+impl Client {
+    fn step(&mut self) {
+        let (cfg, avatar, sex, sock) = (&self.cfg, self.avatar, self.sex, &self.sock);
+        let (mut slot, mut seq, mut last_hello, mut last_send, mut last_ping, mut last_rx) = (self.slot, self.seq, self.last_hello, self.last_send, self.last_ping, self.last_rx);
+        let (mut last_party, mut last_status, mut last_info) = (self.last_party, self.last_status, self.last_info);
+        let buf = &mut self.buf;
+        {
         let now = Instant::now();
         if slot != 0xFF && now - last_rx > Duration::from_secs(12) { println!("[bdsp_coop] relay timeout, rejoining"); slot = 0xFF; }
         if slot == 0xFF && now - last_hello > Duration::from_secs(1) {
@@ -159,7 +180,7 @@ pub fn run(cfg: Config, avatar: u8, sex: u8) {
             last_send = now;
         }
         if slot != 0xFF && now - last_ping > Duration::from_secs(3) { let _ = sock.send(&header(T_PING, slot, &cfg.room)); last_ping = now; }
-        if let Ok(n) = sock.recv(&mut buf) {
+        while let Ok(n) = sock.recv(&mut buf[..]) {
             if n >= 16 && &buf[0..4] == MAGIC {
                 last_rx = now;
                 let (t, from) = (buf[5], buf[6]); let body = &buf[16..n];
@@ -197,5 +218,9 @@ pub fn run(cfg: Config, avatar: u8, sex: u8) {
                 }
             }
         }
+    
+        }
+        self.slot = slot; self.seq = seq; self.last_hello = last_hello; self.last_send = last_send; self.last_ping = last_ping; self.last_rx = last_rx;
+        self.last_party = last_party; self.last_status = last_status; self.last_info = last_info;
     }
 }

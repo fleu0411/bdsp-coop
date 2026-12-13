@@ -9,7 +9,7 @@ nn::init::Start() before the game's SDK runtime is up. That build calls
   0x834  bl start_listen_thread   -> TCP logger thread on port 6969 (nn::socket::Socket/Bind/Listen)
 On Pokemon BDSP 1.0.0 (Ryujinx 1.4.0) nn::socket::Initialize -> CreateClientMonitorByHipc ->
 nn::lmem::AllocateFromExpHeap(NULL heap) => null deref at boot (return address subsdk9+0x5194).
-We NOP those three calls.
+We NOP those three calls (v0.3.3 also changes the task-queue thread core 3 -> 2, see REPLACE below).
 
 v0.3.2: skyline_main also calls nn::fs::MountSdCardForDebug("sd") at 0x7DC. That is the first nn::fs use in
 the process, so nn::fs latches its *default* allocator; Unity's nnMain (SwitchPlayer.nss+0x2aa9c8, nnMain+0x98)
@@ -32,6 +32,12 @@ PATCHES = {  # text offset: expected original instruction (bl)
     0x7DC: bytes.fromhex("3a3f0094"),  # bl nn::fs::MountSdCardForDebug("sd")  (v0.3.2, see below)
     0x834: bytes.fromhex("60120094"),  # bl 0x51b4 start_listen_thread
 }
+# v0.3.3: byte patches that are not NOPs. SafeTaskQueue::startThread(prio=0x14, core=3, stack=0x10000) is called
+# at text 0x590 from the MountRom hook; "mov w2,#3" (0x584) is the ideal core. BDSP's npdm only grants cores 0-2,
+# so nn::os::CreateThread -> svc CreateThread fails with InvalidCoreId -> nn::err abort (ResultErrApplicationAborted).
+REPLACE = {
+    0x584: (bytes.fromhex("62008052"), bytes.fromhex("42008052")),  # mov w2,#3  ->  mov w2,#2
+}
 
 
 def load(d):
@@ -51,7 +57,7 @@ def patch(d):
     modid = d[0x40:0x54].hex()
     flags, segs = load(d)
     text = segs[0]
-    if all(text[o:o + 4] == NOP for o in PATCHES):
+    if all(text[o:o + 4] == NOP for o in PATCHES) and all(text[o:o + 4] == new for o, (old, new) in REPLACE.items()):
         return None  # already patched
     if modid != ORIG_MODID:
         raise SystemExit(f"unexpected Skyline build {modid}")
@@ -59,6 +65,10 @@ def patch(d):
         if text[o:o + 4] != want:
             raise SystemExit(f"unexpected bytes at text+{o:#x}: {text[o:o+4].hex()}")
         text[o:o + 4] = NOP
+    for o, (old, new) in REPLACE.items():
+        if text[o:o + 4] != old:
+            raise SystemExit(f"unexpected bytes at text+{o:#x}: {text[o:o+4].hex()}")
+        text[o:o + 4] = new
     hdr = bytearray(d[:0x100])
     pos = 0x100; body = b""
     for i, seg in enumerate(segs):

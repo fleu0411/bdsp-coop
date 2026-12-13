@@ -1,4 +1,4 @@
-# BDSP Co-op (Ryujinx) — v0.3.2
+# BDSP Co-op (Ryujinx) — v0.3.3
 
 See each other walking around Sinnoh in **Pokémon Brilliant Diamond** (exefs build ID F87FC6075104EC4D9642A4AA6BB22216) on Ryujinx. Also: watch both teams live, Soul-Link, send gifts, trade Pokémon and warp to your brother.
 Contains **no game files**: just our Rust Skyline plugin source + build, the open-source Skyline loader (subsdk9), a UDP relay server and the BDSPCoop companion app.
@@ -18,6 +18,8 @@ Not on the same Wi-Fi? Connor forwards **UDP 27015** on his router and the broth
 
 Logs (Ryujinx → Options → Settings → Logging → enable Guest): look for '[bdsp_coop] v0.3 loading', 'joined room CONN-01 as slot 0', 'gift:', 'trade N:' and 'warped to brother'.
 Turn features off in %APPDATA%\Ryujinx\sdcard\bdsp_coop.ini: render=0 / gifts=0 / trades=0 / warp=0.
+
+**v0.3.3:** fixes the third boot crash (InvalidCoreId: Skyline started its plugin-loader thread on core 3, but Brilliant Diamond only allows cores 0-2). The plugin also no longer starts its own threads. Guest log should show "[bdsp_coop] v0.3.3 loading".
 
 **v0.3.2:** fixes the second boot crash (ResultFsDefaultAllocatorAlreadyUsed: the loader mounted the SD card before the game set up its file system; the plugin now mounts it later). Guest log should show "[bdsp_coop] v0.3.2 loading" and "config loaded from sd:/bdsp_coop.ini".
 
