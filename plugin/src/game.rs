@@ -18,6 +18,7 @@ pub mod rva {
     pub const FM_ON_ZONE_CHANGE: usize = 0x1CDE860;  // FieldManager::OnZoneChange(bool walk)
     pub const FM_ON_SCENE_CHANGE: usize = 0x1CE3900; // FieldManager::OnSceneChange() : IEnumerator
     pub const FM_ENCOUNT_START: usize = 0x1CE5690;   // FieldManager::EncountStart(type, tr1, tr2)
+    pub const SEQ_UPDATE: usize = 0x1A67B30;         // SmartPoint.AssetAssistant.Sequencer::Update() - Unity per-frame Update of the singleton that drives the whole game loop (v0.4.1 keep-alive only)
     // Calls
     pub const EM_ACTIVE_FIELD_PLAYER: usize = 0x1FF0030; // EntityManager::get_activeFieldPlayer()
     pub const FPE_IS_RUN: usize = 0x21636E0;

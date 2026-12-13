@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::net::UdpSocket;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use crate::smooth;
 
 pub const MAGIC: &[u8; 4] = b"BDCO";
 pub const VER: u8 = 2;
@@ -23,6 +24,8 @@ pub static FEAT_DEX: AtomicBool = AtomicBool::new(false);
 pub static FEAT_AURA: AtomicBool = AtomicBool::new(false);
 pub static FEAT_EMOTES: AtomicBool = AtomicBool::new(false);
 const FULL: usize = crate::game::FULL_SIZE;
+/// v0.4.1: client rejoins if the relay has been silent this long (relay TIMEOUT is 45 s; PING every 3 s keeps both sides alive).
+const RELAY_SILENCE_SECS: u64 = 50;
 
 #[derive(Clone, Copy, Default, Debug)]
 pub struct PlayerState { pub zone: u16, pub anim: u8, pub flags: u8, pub pos: [f32; 3], pub yaw: f32 }
@@ -141,6 +144,8 @@ pub struct Client {
     last_hello: Instant, last_send: Instant, last_ping: Instant, last_rx: Instant,
     last_party: Option<([PartyEntry; 6], u8, u8)>, last_status: Option<Status>, last_info: Instant, buf: [u8; 1024],
     seqs: HashMap<u8, (u32, Instant)>,
+    /// v0.4.1: STATE cadence (20 ms while moving / 100 ms idle heartbeat), last STATE content sent, and keep-alive bookkeeping.
+    last_state: Instant, last_sent: Option<(u16, u8, u8, [f32; 3], f32)>, field_seen: bool, last_full: Instant,
 }
 static mut CLIENT: Option<Client> = None;
 
@@ -154,44 +159,64 @@ pub fn start(cfg: Config, avatar: u8, sex: u8) -> bool {
     println!("[bdsp_coop] v0.4 features: shared_box={} shared_dex={} aura={} emotes={}", cfg.shared_box, cfg.shared_dex, cfg.aura, cfg.emotes);
     let now = Instant::now();
     unsafe { *core::ptr::addr_of_mut!(CLIENT) = Some(Client { sock, cfg, avatar, sex, slot: 0xFF, seq: 0, last_hello: now - Duration::from_secs(5),
-        last_send: now, last_ping: now, last_rx: now, last_party: None, last_status: None, last_info: now - Duration::from_secs(5), buf: [0u8; 1024], seqs: HashMap::new() }); }
+        last_send: now, last_ping: now, last_rx: now, last_party: None, last_status: None, last_info: now - Duration::from_secs(5), buf: [0u8; 1024], seqs: HashMap::new(),
+        last_state: now - Duration::from_secs(5), last_sent: None, field_seen: false, last_full: now }); }
     true
 }
 
-/// Main thread only (called once per frame from FieldPlayerEntity::OnUpdate).
+/// Main thread only (called once per frame from FieldPlayerEntity::OnUpdate): full pump (STATE, party, status, dex, replies).
 pub fn pump() {
-    unsafe { if let Some(c) = (*core::ptr::addr_of_mut!(CLIENT)).as_mut() { c.step(); } }
+    unsafe { if let Some(c) = (*core::ptr::addr_of_mut!(CLIENT)).as_mut() { c.field_seen = true; c.last_full = Instant::now(); c.step(true); } }
+}
+
+/// v0.4.1: keep-alive from an always-running per-frame hook (Sequencer::Update). Never touches the game: only
+/// receives, answers HELLO/timeouts and sends PING. Does nothing before the first overworld frame (so boot/title are
+/// untouched) and while the full pump is running (overworld).
+pub fn pump_light() {
+    unsafe { if let Some(c) = (*core::ptr::addr_of_mut!(CLIENT)).as_mut() {
+        if c.field_seen && c.last_full.elapsed() > Duration::from_millis(250) { c.step(false); }
+    } }
 }
 
 impl Client {
-    fn step(&mut self) {
+    fn step(&mut self, full: bool) {
         let (cfg, avatar, sex, sock) = (&self.cfg, self.avatar, self.sex, &self.sock);
         let (mut slot, mut seq, mut last_hello, mut last_send, mut last_ping, mut last_rx) = (self.slot, self.seq, self.last_hello, self.last_send, self.last_ping, self.last_rx);
         let (mut last_party, mut last_status, mut last_info) = (self.last_party, self.last_status, self.last_info);
+        let (mut last_state, mut last_sent) = (self.last_state, self.last_sent);
         let buf = &mut self.buf;
         let seqs = &mut self.seqs;
         {
         let now = Instant::now();
-        if slot != 0xFF && now - last_rx > Duration::from_secs(12) { println!("[bdsp_coop] relay timeout, rejoining"); slot = 0xFF; }
-        if slot == 0xFF && now - last_hello > Duration::from_secs(1) {
+        if slot != 0xFF && now - last_rx > Duration::from_secs(RELAY_SILENCE_SECS) { println!("[bdsp_coop] relay timeout, rejoining"); slot = 0xFF; }
+        if slot == 0xFF && now - last_hello > Duration::from_secs(1) && (full || self.field_seen) {
             let mut p = header(T_HELLO, 0xFF, &cfg.room);
             let mut name = [0u8; 16]; for (i, b) in cfg.name.bytes().take(16).enumerate() { name[i] = b; }
             p.extend_from_slice(&name); p.push(avatar); p.push(sex); p.push(0); // role 0 = game client
             let _ = sock.send(&p); last_hello = now;
         }
-        if slot != 0xFF && now - last_send > Duration::from_millis(50) {
-            let (st, party, status, replies, dex) = match SHARED.lock() {
-                Ok(mut g) => match g.as_mut() { Some(s) => (s.local, s.party, s.status, std::mem::take(&mut s.replies), s.dex_out.take()), None => (None, None, None, Vec::new(), None) },
-                Err(_) => (None, None, None, Vec::new(), None),
+        // v0.4.1: STATE goes out at up to ~50 Hz (20 ms) while pos/yaw/anim/flags/zone change, else a 100 ms heartbeat.
+        // Party / status / dex / replies keep their 50 ms cadence below.
+        if full && slot != 0xFF {
+            let local = match SHARED.lock() { Ok(g) => g.as_ref().and_then(|s| s.local), Err(_) => None };
+            if let Some(st) = local {
+                let cur = (st.zone, st.anim, st.flags, st.pos, st.yaw);
+                if now - last_state >= smooth::state_interval(smooth::state_changed(last_sent, cur)) {
+                    let mut p = header(T_STATE, slot, &cfg.room);
+                    p.extend_from_slice(&seq.to_le_bytes()); p.extend_from_slice(&st.zone.to_le_bytes());
+                    p.push(st.anim); p.push(st.flags);
+                    for f in [st.pos[0], st.pos[1], st.pos[2], st.yaw] { p.extend_from_slice(&f.to_le_bytes()); }
+                    let _ = sock.send(&p); seq = seq.wrapping_add(1);
+                    last_state = now; last_sent = Some(cur);
+                }
+            }
+        }
+        if full && slot != 0xFF && now - last_send > Duration::from_millis(50) {
+            let (party, status, replies, dex) = match SHARED.lock() {
+                Ok(mut g) => match g.as_mut() { Some(s) => (s.party, s.status, std::mem::take(&mut s.replies), s.dex_out.take()), None => (None, None, Vec::new(), None) },
+                Err(_) => (None, None, Vec::new(), None),
             };
             if let Some(d) = dex { let mut p = header(T_DEX, slot, &cfg.room); p.extend_from_slice(&d[..]); let _ = sock.send(&p); }
-            if let Some(st) = st {
-                let mut p = header(T_STATE, slot, &cfg.room);
-                p.extend_from_slice(&seq.to_le_bytes()); p.extend_from_slice(&st.zone.to_le_bytes());
-                p.push(st.anim); p.push(st.flags);
-                for f in [st.pos[0], st.pos[1], st.pos[2], st.yaw] { p.extend_from_slice(&f.to_le_bytes()); }
-                let _ = sock.send(&p); seq = seq.wrapping_add(1);
-            }
             let resend = now - last_info > Duration::from_secs(2);
             if let Some(pt) = party { if resend || last_party != Some(pt) {
                 let mut p = header(T_PARTY, slot, &cfg.room);
@@ -273,14 +298,8 @@ impl Client {
         }
         self.slot = slot; self.seq = seq; self.last_hello = last_hello; self.last_send = last_send; self.last_ping = last_ping; self.last_rx = last_rx;
         self.last_party = last_party; self.last_status = last_status; self.last_info = last_info;
+        self.last_state = last_state; self.last_sent = last_sent;
     }
 }
 
-/// Drop late/reordered UDP STATE packets (they made avatars twitch backwards). A peer that restarted
-/// (seq reset) or went quiet for 2 s is accepted again immediately.
-pub fn state_is_newer(prev: Option<(u32, Instant)>, seq: u32, now: Instant) -> bool {
-    match prev {
-        None => true,
-        Some((p, t)) => now.duration_since(t) > Duration::from_secs(2) || seq < 64 || (seq.wrapping_sub(p) as i32) > 0,
-    }
-}
+pub use crate::smooth::state_is_newer;

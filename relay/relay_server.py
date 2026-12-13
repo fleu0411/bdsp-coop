@@ -72,7 +72,9 @@ BOX_REMOVE_B = struct.Struct("<IBxxxI")   # op_id, party idx, pid               
 BOX_ADD_H = struct.Struct("<IBxxxI")      # op_id, 0, pid + 344s                           (356)
 BOX_ACK_B = struct.Struct("<IBBxxI")      # op_id, op (1 remove / 2 add), status, pid     (12)
 EMOTE_B = struct.Struct("<BBxx")          # from slot, emote code                          (4)
-TIMEOUT = 10.0
+# v0.4.1: 45 s. The plugin only runs its full network pump in the overworld; during battles/menus/cutscenes it sends PING
+# every 3 s (Sequencer::Update keep-alive), but a long loading screen must not drop a player (2 -> 0 -> 2).
+TIMEOUT = 45.0
 MAX_PER_ROOM = 4
 MONEY_MAX, ITEM_MAX, QTY_MAX = 999999, 1822, 999
 TRADE_RETRY, TRADE_TIMEOUT = 2.0, 20.0

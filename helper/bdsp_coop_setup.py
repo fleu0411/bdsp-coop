@@ -1,4 +1,4 @@
-r"""BDSP Co-op companion (v0.4) - setup + live co-op dashboard for Ryujinx.
+r"""BDSP Co-op companion (v0.4.1) - setup + live co-op dashboard for Ryujinx.
 Tabs: Setup | Live Co-op | Sinnoh Map | Shared Box | Soul-Link | Gift | Trade.
 HOST (Connor):  Start Host Server -> Install to Ryujinx (uses 127.0.0.1 automatically).
 JOIN (brother): type the host's LAN IP + same room code -> Install to Ryujinx.
@@ -15,7 +15,7 @@ import relay_server  # noqa: E402  (bundled into the exe by PyInstaller)
 import coop_logic as L  # noqa: E402
 import coop_shared as CS  # noqa: E402
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 TABS = ["Setup", "Live Co-op", "Sinnoh Map", "Shared Box", "Soul-Link", "Gift", "Trade"]
 FEATURES = [("shared_box", "Shared PC Box"), ("shared_dex", "Shared Pokedex"), ("aura", "Proximity Aura (slow heal near brother)"), ("emotes", "Emotes")]
 DATA_DIR = os.path.join(os.path.expanduser("~"), "BDSPCoop")

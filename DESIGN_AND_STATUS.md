@@ -240,3 +240,8 @@ Each RVA below was checked in dump.cs and by disassembly:
 - Emotes use no new game RVA, only the existing clone position writes (a 250 ms Y hop).
 - STATE packets now drop out-of-order sequence numbers.
 
+
+
+## v0.4.1
+- Remote avatar smoothing (plugin/src/smooth.rs, host-tested): animation gating, velocity-aware dead-reckoning (cap 20 u/s, <=100 ms, snap > 5 units), 1 - exp(-18 dt) smoothing. STATE send: 20 ms while changing, 100 ms idle heartbeat; party/status/dex/replies stay on 50 ms, PING 3 s.
+- Keep-alive: hook on Sequencer::Update (dump.cs RVA 0x1A67B30, first four instructions are not PC-relative) calls net::pump_light() after the original: recv + HELLO/timeout + PING only, only after the first overworld frame. Relay TIMEOUT 10 s -> 45 s, client rejoin 12 s -> 50 s. Supersedes the 10 s / 12 s numbers above.

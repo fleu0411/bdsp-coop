@@ -1,4 +1,4 @@
-# BDSP Co-op (Ryujinx) — v0.4.0
+# BDSP Co-op (Ryujinx) — v0.4.1
 
 See each other walking around Sinnoh in **Pokémon Brilliant Diamond** (exefs build ID F87FC6075104EC4D9642A4AA6BB22216) on Ryujinx. Also: watch both teams live, Soul-Link, send gifts, trade Pokémon and warp to your brother.
 Contains **no game files**: just our Rust Skyline plugin source + build, the open-source Skyline loader (subsdk9), a UDP relay server and the BDSPCoop companion app.
@@ -36,6 +36,16 @@ Turn features off in %APPDATA%\Ryujinx\sdcard\bdsp_coop.ini: render=0 / gifts=0 
 
 Skyline loader: https://github.com/skyline-dev/skyline (MIT). skyline-rs: https://github.com/ultimate-research/skyline-rs (MIT).
 
+
+## v0.4.1 — smoother remote avatars, no more 2 -> 0 -> 2 disconnects
+
+- **Smooth movement:** the brother's avatar no longer restarts its animation every frame (AnimationPlayer::Play is only called when the
+  animation changes). Position updates are sent up to ~50 Hz while moving (100 ms heartbeat when standing still), and the avatar is
+  velocity-smoothed with <= 100 ms of bounded dead-reckoning and frame-rate independent smoothing (1 - exp(-18 dt)). Warps still snap.
+  The v0.4.0 savedPosition / savedYawAngle teleport-flicker fix is untouched.
+- **Stays connected in battles and menus:** a keep-alive hook on Sequencer::Update (runs every frame everywhere) only receives and sends
+  PING (never touches game objects, and does nothing until your first overworld frame). The relay timeout is now 45 s (was 10 s) and the
+  client rejoins after 50 s of relay silence (was 12 s).
 
 ## v0.4.0 — Shared Box, Shared Pokédex, Proximity Aura, Sinnoh Map, Emotes (+ teleport-flicker fix)
 

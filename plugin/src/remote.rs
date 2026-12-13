@@ -6,6 +6,7 @@
 //! move the camera; we drive position/yaw/animation directly.
 use crate::game::{self, off, Ptr, V3};
 use crate::net::{self, PlayerState};
+use crate::smooth::{self, Track};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -17,7 +18,10 @@ static mut HOPS: [Option<Instant>; MAX_SLOTS] = [None, None, None, None];
 pub fn hop(slot: u8) { if (slot as usize) < MAX_SLOTS { unsafe { (*core::ptr::addr_of_mut!(HOPS))[slot as usize] = Some(Instant::now()); } } }
 pub fn hop_offset(elapsed_ms: f32) -> f32 { if !(0.0..250.0).contains(&elapsed_ms) { 0.0 } else { 0.45 * (core::f32::consts::PI * elapsed_ms / 250.0).sin() } }
 
-struct Vis { pos: V3, yaw: f32 }
+/// v0.4.1: per-slot visual state. track = velocity-aware position smoothing (smooth.rs), last_rx = arrival time of the
+/// newest network sample we have folded into the track, last_anim = animation last sent to AnimationPlayer::Play
+/// (reset with the Vis on spawn/despawn, so a fresh clone always gets its animation once).
+struct Vis { track: Track, yaw: f32, last_rx: Option<Instant>, last_anim: Option<u8> }
 struct MainState { last_zone: i32, settle_until: Option<Instant>, vis: [Option<Vis>; MAX_SLOTS], spawn_cd: [Option<Instant>; MAX_SLOTS] }
 static mut MAIN: MainState = MainState { last_zone: -1, settle_until: None, vis: [None, None, None, None], spawn_cd: [None, None, None, None] };
 
@@ -66,12 +70,12 @@ pub unsafe fn local_tick(player: Ptr, dt: f32) {
     let st = PlayerState { zone: zone as u16, anim: if (0..=255).contains(&anim) { anim as u8 } else { 0 }, flags, pos: [pos.x, pos.y, pos.z], yaw };
 
     // Publish local state; copy remote snapshot (never block the game thread).
-    let mut snap: [Option<PlayerState>; MAX_SLOTS] = [None; MAX_SLOTS];
+    let mut snap: [Option<(PlayerState, Instant)>; MAX_SLOTS] = [None; MAX_SLOTS];
     if let Ok(mut g) = net::SHARED.try_lock() {
         if let Some(s) = g.as_mut() {
             s.local = Some(st);
             s.remotes.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(10));
-            for (slot, (r, _)) in s.remotes.iter() { if (*slot as usize) < MAX_SLOTS && *slot != s.my_slot { snap[*slot as usize] = Some(*r); } }
+            for (slot, (r, t)) in s.remotes.iter() { if (*slot as usize) < MAX_SLOTS && *slot != s.my_slot { snap[*slot as usize] = Some((*r, *t)); } }
         }
     } else { return; }
 
@@ -82,15 +86,14 @@ pub unsafe fn local_tick(player: Ptr, dt: f32) {
     }
     let settled = m.settle_until.map(|t| Instant::now() >= t).unwrap_or(true);
     let render = RENDER.load(Ordering::Relaxed);
-    let k = (dt * 12.0).clamp(0.0, 1.0);
+    let k = smooth::smooth_k(dt); // frame-rate independent: 1 - exp(-18 dt)
 
     for slot in 0..MAX_SLOTS {
-        let want = render && settled && snap[slot].map(|r| r.zone as i32 == zone).unwrap_or(false);
+        let want = render && settled && snap[slot].map(|(r, _)| r.zone as i32 == zone).unwrap_or(false);
         let mut c = CLONES[slot].load(Ordering::Relaxed) as Ptr;
         if !c.is_null() && !game::alive(c) { CLONES[slot].store(0, Ordering::Relaxed); m.vis[slot] = None; c = core::ptr::null_mut(); }
         if !want { if !c.is_null() { despawn(slot, "peer left zone"); } continue; }
-        let r = match snap[slot] { Some(r) => r, None => continue };
-        let target = V3 { x: r.pos[0], y: r.pos[1], z: r.pos[2] };
+        let (r, rx) = match snap[slot] { Some(x) => x, None => continue };
         if c.is_null() {
             // Only clone while the local player is in normal walking form (no bike mesh on the clone)
             if bike || m.spawn_cd[slot].map(|t| Instant::now() < t).unwrap_or(false) { continue; }
@@ -99,19 +102,25 @@ pub unsafe fn local_tick(player: Ptr, dt: f32) {
             if nc.is_null() || !game::alive(nc) || nc == player { println!("[bdsp_coop] spawn failed for slot {}", slot); continue; }
             CLONES[slot].store(nc as usize, Ordering::Relaxed);
             game::wr::<bool>(nc, off::IGNORE_PLAYER_COL, true);
-            m.vis[slot] = Some(Vis { pos: target, yaw: r.yaw });
+            m.vis[slot] = Some(Vis { track: Track::new(r.pos), yaw: r.yaw, last_rx: Some(rx), last_anim: None });
             c = nc;
             println!("[bdsp_coop] spawned slot {} in zone {}", slot, zone);
         }
-        let v = m.vis[slot].get_or_insert(Vis { pos: target, yaw: r.yaw });
-        let dx = target.x - v.pos.x; let dy = target.y - v.pos.y; let dz = target.z - v.pos.z;
-        if dx * dx + dy * dy + dz * dz > 25.0 { v.pos = target; v.yaw = r.yaw; } else {
-            v.pos = V3 { x: v.pos.x + dx * k, y: v.pos.y + dy * k, z: v.pos.z + dz * k };
-            v.yaw = lerp_angle(v.yaw, r.yaw, k);
+        let v = m.vis[slot].get_or_insert(Vis { track: Track::new(r.pos), yaw: r.yaw, last_rx: Some(rx), last_anim: None });
+        // New network sample? Fold it into the velocity estimate (dt = arrival gap), then glide toward the bounded
+        // dead-reckoned target (<= 100 ms of extrapolation) with 1 - exp(-18 dt) smoothing. Teleports (> 5 units) snap.
+        if v.last_rx != Some(rx) {
+            let gap = v.last_rx.map(|p| rx.saturating_duration_since(p).as_secs_f32()).unwrap_or(0.033);
+            v.track.on_sample(r.pos, gap);
+            v.last_rx = Some(rx);
         }
+        let age = rx.elapsed().as_secs_f32();
+        if v.track.step(age, dt) { v.yaw = r.yaw; } else { v.yaw = lerp_angle(v.yaw, r.yaw, k); }
+        let p = v.track.shown;
+        let vpos = V3 { x: p[0], y: p[1], z: p[2] };
         let hops = &mut *core::ptr::addr_of_mut!(HOPS);
         let lift = match hops[slot] { Some(t0) => { let ms = t0.elapsed().as_secs_f32() * 1000.0; if ms >= 250.0 { hops[slot] = None; } hop_offset(ms) } None => 0.0 };
-        let shown = V3 { x: v.pos.x, y: v.pos.y + lift, z: v.pos.z };
+        let shown = V3 { x: vpos.x, y: vpos.y + lift, z: vpos.z };
         // v0.4 teleport-flicker fix. Every BaseEntity (our clone too, via its OnEnable registration) runs
         // OnEarlyUpdate (0x205AB50: worldPosition = savedPosition = transform.position, yaw = savedYaw = euler.y)
         // and OnPostLateUpdate (0x205A790: transform.position += worldPosition - savedPosition,
@@ -127,6 +136,7 @@ pub unsafe fn local_tick(player: Ptr, dt: f32) {
         let t = game::transform(c);
         game::set_position(t, shown);
         game::set_euler(t, V3 { x: 0.0, y: v.yaw, z: 0.0 });
-        game::anim_play(c, r.anim as i32, 0.15);
+        // v0.4.1: only (re)start the clip when the peer's animation index actually changed (was every frame -> constant restart/cross-fade).
+        if smooth::anim_changed(&mut v.last_anim, r.anim) { game::anim_play(c, r.anim as i32, 0.15); }
     }
 }
