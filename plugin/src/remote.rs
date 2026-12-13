@@ -16,6 +16,34 @@ pub static RENDER: AtomicBool = AtomicBool::new(true);
 /// v0.4 emotes: a 250 ms, 0.45-unit Y hop on the remote clone (render-only, existing position writes).
 static mut HOPS: [Option<Instant>; MAX_SLOTS] = [None, None, None, None];
 pub fn hop(slot: u8) { if (slot as usize) < MAX_SLOTS { unsafe { (*core::ptr::addr_of_mut!(HOPS))[slot as usize] = Some(Instant::now()); } } }
+/// v0.5.0: live native balloon per slot: (Balloon*, the clone Transform it targets, spawn time). Main thread only.
+static mut BALLOONS: [Option<(usize, usize, Instant)>; MAX_SLOTS] = [None, None, None, None];
+/// Emote from the relay: native BDSP balloon above the clone (if enabled and possible) + the v0.4 hop as bonus/fallback.
+pub fn emote(slot: u8, code: u8) {
+    hop(slot);
+    let s = slot as usize;
+    if s >= MAX_SLOTS || !crate::net::FEAT_BALLOONS.load(Ordering::Relaxed) { return; }
+    let ty = match crate::balloon::balloon_type(code) { Some(t) => t, None => return };
+    unsafe {
+        let c = CLONES[s].load(Ordering::Relaxed) as Ptr;
+        if c.is_null() || !game::alive(c) { return; }
+        drop_balloon(s);
+        let t = game::transform(c);
+        if t.is_null() { return; }
+        let b = game::set_balloon(ty, t);
+        if b.is_null() { println!("[bdsp_coop] balloon {} unavailable (no FieldCanvas / pool full) - hop only", ty); return; }
+        (*core::ptr::addr_of_mut!(BALLOONS))[s] = Some((b as usize, t as usize, Instant::now()));
+    }
+}
+/// Deletes slot s's balloon, but only while it still targets our clone's Transform (same scene, pool-rooted object).
+unsafe fn drop_balloon(s: usize) {
+    if let Some((b, t, _)) = (*core::ptr::addr_of_mut!(BALLOONS))[s].take() {
+        let b = b as Ptr;
+        if game::rd::<usize>(b, game::off5::BALLOON_TARGET) == t { game::delete_balloon(b); }
+    }
+}
+/// Scene unload / scene change: the FieldCanvas (and its pool) may be going away - forget pointers, never touch them.
+pub fn forget_balloons() { unsafe { *core::ptr::addr_of_mut!(BALLOONS) = [None, None, None, None]; } }
 pub fn hop_offset(elapsed_ms: f32) -> f32 { if !(0.0..250.0).contains(&elapsed_ms) { 0.0 } else { 0.45 * (core::f32::consts::PI * elapsed_ms / 250.0).sin() } }
 
 /// v0.4.1: per-slot visual state. track = velocity-aware position smoothing (smooth.rs), last_rx = arrival time of the
@@ -31,6 +59,7 @@ pub fn is_clone(p: Ptr) -> bool {
 }
 
 unsafe fn despawn(slot: usize, why: &str) {
+    drop_balloon(slot); // before the clone (its Transform) is destroyed
     let c = CLONES[slot].swap(0, Ordering::Relaxed) as Ptr;
     if !c.is_null() {
         let go = game::game_object(c); // null if already destroyed by Unity
@@ -88,6 +117,10 @@ pub unsafe fn local_tick(player: Ptr, dt: f32) {
     let render = RENDER.load(Ordering::Relaxed);
     let k = smooth::smooth_k(dt); // frame-rate independent: 1 - exp(-18 dt)
 
+    for s in 0..MAX_SLOTS {
+        let old = (*core::ptr::addr_of!(BALLOONS))[s].map(|(_, _, t0)| t0.elapsed().as_secs_f32() >= crate::balloon::BALLOON_SECS).unwrap_or(false);
+        if old { drop_balloon(s); }
+    }
     for slot in 0..MAX_SLOTS {
         let want = render && settled && snap[slot].map(|(r, _)| r.zone as i32 == zone).unwrap_or(false);
         let mut c = CLONES[slot].load(Ordering::Relaxed) as Ptr;

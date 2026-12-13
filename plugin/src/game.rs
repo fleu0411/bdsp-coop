@@ -249,3 +249,19 @@ pub unsafe fn dex_set(monsno: u32, status: u8, sex: u32, color: bool) {
     if !(1..=DEX_MAX as u32).contains(&monsno) || !(DEX_SEE..=DEX_GET).contains(&status) || sex > 1 { return; }
     fp::<extern "C" fn(u32, i32, u32, i32, bool, *const u8)>(rva4::ZUKAN_SET_POKE)(monsno, status as i32, sex, 0, color, NULL)
 }
+
+
+// ---------------- v0.5.0: native overworld emotion balloons (verified, see balloon.rs header) ----------------
+pub mod rva5 {
+    pub const FC_SET_BALLOON: usize = 0x1E66A90;    // FieldCanvas::SetBalloon(int type, Transform target) : Balloon (static)
+    pub const FC_DELETE_BALLOON: usize = 0x1E66B50; // FieldCanvas::DeleteBalloon(Balloon) (static)
+}
+pub mod off5 {
+    pub const BALLOON_TARGET: usize = 0x20;         // Balloon.Target : Transform
+}
+/// Returns the pooled Balloon or null (no FieldCanvas / pool full). type must come from balloon::balloon_type.
+pub unsafe fn set_balloon(ty: i32, target: Ptr) -> Ptr {
+    if !(0..=crate::balloon::MAX_VERIFIED_TYPE).contains(&ty) || !alive(target) { return core::ptr::null_mut(); }
+    fp::<extern "C" fn(i32, Ptr, *const u8) -> Ptr>(rva5::FC_SET_BALLOON)(ty, target, NULL)
+}
+pub unsafe fn delete_balloon(b: Ptr) { if !b.is_null() { fp::<extern "C" fn(Ptr, *const u8)>(rva5::FC_DELETE_BALLOON)(b, NULL) } }

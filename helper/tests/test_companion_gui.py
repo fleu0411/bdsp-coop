@@ -62,7 +62,7 @@ class GuiLayout(unittest.TestCase):
             app.mode.set("join"); app.on_mode(); app.mode.set("host"); app.on_mode()
             self.assertEqual(app.vars["ip"].get(), "127.0.0.1")
             # v0.4 widgets
-            self.assertEqual(len(app.box_cells), 30); self.assertEqual(set(app.feat), {"shared_box", "shared_dex", "aura", "emotes"})
+            self.assertEqual(len(app.box_cells), 30); self.assertEqual(set(app.feat), {"shared_box", "shared_dex", "aura", "emotes", "balloons", "follower", "pvp"}); app.refresh_v05(); self.assertEqual(app.brother_slot(), 1)
             app.dash.process(R.STATE, 0, R.STATE_B.pack(1, 0, 0, 0, 0.0, 0.0, 0.0, 0.0)); app.dash.process(R.STATE, 1, R.STATE_B.pack(1, 0, 0, 0, 2.0, 0.0, 0.0, 0.0))
             app.dash.process(R.JSON, R.RELAY_SLOT, json.dumps({"op": "emote", "from": 1, "from_name": "Bro", "emote": "gg", "icon": "x", "label": "GG"}).encode())
             app.refresh()

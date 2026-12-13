@@ -14,9 +14,52 @@ SF_AURA = 2
 
 EMOTES = {  # key: (code, icon, label)
     "wave": (1, "\U0001F44B", "Wave"), "heart": (2, "\u2764\ufe0f", "Heart"), "shiny": (3, "\u2728", "Shiny!"),
-    "wait": (4, "\u270B", "Wait!"), "heal": (5, "\U0001F48A", "Heal"), "trade": (6, "\U0001F504", "Trade?"), "gg": (7, "\U0001F389", "GG"),
+    "wait": (4, "\u270B", "Wait!"), "heal": (5, "\U0001F48A", "Heal!"), "trade": (6, "\U0001F504", "Trade?"), "gg": (7, "\U0001F389", "GG"),
+    # v0.5.0 (native in-game balloons; codes 8-16)
+    "exclaim": (8, "\u2757", "!"), "question": (9, "\u2753", "?"), "music": (10, "\U0001F3B5", "Music"), "sweat": (11, "\U0001F4A6", "Sweat"),
+    "sleep": (12, "\U0001F4A4", "Sleep"), "sad": (13, "\U0001F622", "Sad"), "angry": (14, "\U0001F4A2", "Angry"),
+    "follow": (15, "\U0001F449", "Follow me!"), "battle": (16, "\u2694\ufe0f", "Battle?"),
 }
 EMOTE_ORDER = ["wave", "heart", "shiny", "wait", "heal", "trade", "gg"]
+CALLOUT_ORDER = ["follow", "wait", "shiny", "heal", "battle", "exclaim", "question", "music", "sweat", "sleep", "sad", "angry"]
+# Mirror of plugin/src/balloon.rs balloon_type(): emote code -> verified BDSP Balloon type (IconName index 0..13)
+BALLOON_NAMES = ["exclamation", "exclamation x2", "heart", "note", "note x2", "notice", "panic", "question", "sad", "silent", "sleepy", "sparkle", "stress", "battle"]
+BALLOON_OF_CODE = {1: 5, 2: 2, 3: 11, 4: 9, 5: 3, 6: 7, 7: 4, 8: 0, 9: 7, 10: 3, 11: 6, 12: 10, 13: 8, 14: 12, 15: 1, 16: 13}
+SF_NO_FOLLOWER = 4
+
+
+def balloon_for(key):
+    """Emote key -> (balloon type, balloon name) shown in-game above the sender's avatar, or None."""
+    code = EMOTES[key][0]
+    t = BALLOON_OF_CODE.get(code)
+    return None if t is None else (t, BALLOON_NAMES[t])
+
+
+def dedupe_name(name, taken):
+    """v0.5.0 duplicate-name safeguard: 'Connor' -> 'Connor (2)' if another player already uses that name (case-insensitive).
+    Names stay <= 16 bytes (protocol field)."""
+    low = {t.lower() for t in taken}
+    if name.lower() not in low:
+        return name
+    for n in range(2, 100):
+        suf = f" ({n})"
+        cand = name.encode()[:16 - len(suf)].decode(errors="ignore") + suf
+        if cand.lower() not in low:
+            return cand
+    return name
+
+
+def follower_of(party, status=None):
+    """Walking partner shown behind a player: species/form/shiny of party[follow] (PlayerWork.get_TureWalkMemberIndex)."""
+    if not party or (status and status.get("flags", 0) & SF_NO_FOLLOWER):
+        return None
+    f = party.get("follow", 0xFF)
+    if not isinstance(f, int) or not 0 <= f < 6:
+        return None
+    m = party["mons"][f]
+    if not m or m.get("egg"):
+        return None
+    return {"idx": f, "species": m["species"], "form": m.get("form", 0), "shiny": bool(m.get("shiny")), "level": m.get("level", 0)}
 
 
 def default_dir():

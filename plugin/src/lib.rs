@@ -9,6 +9,7 @@ mod sockinit;
 mod sdmount;
 mod remote;
 mod smooth;
+mod balloon;
 
 use game::{rva, Ptr};
 
@@ -30,12 +31,14 @@ unsafe fn fpe_on_late_update(this: Ptr, dt: f32, method: *const u8) {
 
 #[skyline::hook(offset = rva::FC_UNLOAD_FIELD)]
 unsafe fn fc_unload_field(this: Ptr, method: *const u8) -> Ptr {
+    remote::forget_balloons();
     remote::despawn_all("field unload");
     call_original!(this, method)
 }
 
 #[skyline::hook(offset = rva::FM_ON_SCENE_CHANGE)]
 unsafe fn fm_on_scene_change(this: Ptr, method: *const u8) -> Ptr {
+    remote::forget_balloons();
     remote::despawn_all("scene change");
     call_original!(this, method)
 }
@@ -64,7 +67,7 @@ unsafe fn seq_update(this: Ptr, method: *const u8) {
 
 #[skyline::main(name = "bdsp_coop")]
 pub fn main() {
-    println!("[bdsp_coop] v0.4.1 loading (BDSP build F87FC607)");
+    println!("[bdsp_coop] v0.5.0 loading (BDSP build F87FC607)");
     *net::SHARED.lock().unwrap() = Some(net::Shared::new());
     skyline::install_hooks!(fpe_on_update, fpe_on_late_update, fc_unload_field, fm_on_scene_change, fm_on_zone_change, fm_encount_start, seq_update);
     sdmount::mount_sd();

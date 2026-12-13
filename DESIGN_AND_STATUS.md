@@ -245,3 +245,24 @@ Each RVA below was checked in dump.cs and by disassembly:
 ## v0.4.1
 - Remote avatar smoothing (plugin/src/smooth.rs, host-tested): animation gating, velocity-aware dead-reckoning (cap 20 u/s, <=100 ms, snap > 5 units), 1 - exp(-18 dt) smoothing. STATE send: 20 ms while changing, 100 ms idle heartbeat; party/status/dex/replies stay on 50 ms, PING 3 s.
 - Keep-alive: hook on Sequencer::Update (dump.cs RVA 0x1A67B30, first four instructions are not PC-relative) calls net::pump_light() after the original: recv + HELLO/timeout + PING only, only after the first overworld frame. Relay TIMEOUT 10 s -> 45 s, client rejoin 12 s -> 50 s. Supersedes the 10 s / 12 s numbers above.
+
+## v0.5.0 (2026-12-13)
+### 1. In-game emotion balloons — verified in exefs/main disassembly (Build ID F87FC607...)
+| What | RVA / offset |
+|---|---|
+| FieldCanvas::SetBalloon(int type, Transform target) : Balloon (static; returns null if FieldCanvas._instance == null via Object::op_Equality 0x279E610) | 0x1E66A90 |
+| FieldCanvas::_setBalloon — takes a free Balloon from the preallocated pool _balloonArray (+0x30, BALLOON_MAX 10), Target(+0x20)=target, SetActive, PlayAnimation; pool full => null | 0x1E705B0 |
+| FieldCanvas::DeleteBalloon(Balloon) (static, same null-instance guard) -> _deleteBalloon (null check, Index bounds check, 0.1 s fade) | 0x1E66B50 / 0x1E706E0 |
+| FieldCanvas::MyUpdate skips balloons whose Target == null (destroyed clone is safe) | 0x1E70110 |
+| Balloon::PlayAnimation(type, atlas): IconName[type] bounds-checked (27 entries), tween jump table @0x3BA0592 | 0x20563F0 |
+Types (IconName from .cctor 0x2058B10): 0 exclamation, 1 exclamation x2, 2 heart, 3 note, 4 note x2, 5 notice, 6 panic, 7 question, 8 sad, 9 silent, 10 sleepy, 11 sparkle, 12 stress, 13 battle. Only 0..13 are ever passed (plugin/src/balloon.rs, mirrored in coop_shared.BALLOON_OF_CODE).
+Lifecycle: balloon deleted after 2 s, before the clone is destroyed (peer left / zone change / battle), and pointers are just forgotten (never dereferenced) on scene change / field unload. The 250 ms hop always plays too (fallback when no FieldCanvas / pool full / balloons=0).
+### 2. Walking Pokémon sync
+Synced: species/form/shiny/level of party[PlayerWork.get_TureWalkMemberIndex 0x1BBF960] via the existing PARTY packet; shown in roster + app. follower=0 sets STATUS flag 4.
+NOT rendered in-game in v0.5.0: BDSP's partner is a WalkingCharacterController created by FieldWalkingManager (LoadMD 0x20B82F0 -> Utils::LoadAsset 0x1D06900 "fieldwalking" bundle with an Action<object> callback; CreatePartner 0x20B8920 is a coroutine). Loading another species' model needs an async asset-bundle load + managed delegate from native code, which is not verified safe, so it is not shipped.
+### 3. PvP vs brother's live team
+Relay: pvp_challenge -> TEAM_REQ(27) to brother's game -> TEAM_DATA(28) per party slot (read-only cp_serialize, Accessor::Serialize_FullData 0x269FC70, out of battle) -> exact .pb8 files saved in ~/BDSPCoop/pvp_teams/ and listed in the app.
+NOT done in v0.5.0: launching the in-game trainer battle (BATTLE_SETUP_PARAM / enemy PokeParty build) — not verified in disassembly, so not shipped.
+### 4. Duplicate-name safeguard
+Relay renames a second same-name player "Name (2)", warns companions, resolves the companion's own player by explicit slot > unique name > same host IP, and rejects warp/gift/PvP to yourself. App: resolve_me_brother() never returns me as brother, warns on mismatch/collision, and has a "Brother is:" picker.
+

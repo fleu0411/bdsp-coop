@@ -35,10 +35,10 @@ class PatchedSkyline(unittest.TestCase):
 
 
 class PluginPayload(unittest.TestCase):
-    def test_nro_is_v041_inits_sockets_and_mounts_sd(self):
+    def test_nro_is_v050_inits_sockets_and_mounts_sd(self):
         n = open(os.path.join(ROOT, "helper", "payload", "libbdsp_coop.nro"), "rb").read()
         self.assertEqual(n[0x10:0x14], b"NRO0")
-        self.assertIn(b"v0.4.1 loading", n)
+        self.assertIn(b"v0.5.0 loading", n)
         self.assertIn(b"nn::socket initialized by plugin", n)
         self.assertIn(b"_ZN2nn2fs19MountSdCardForDebugEPKc", n)
         self.assertIn(b"config loaded from", n)

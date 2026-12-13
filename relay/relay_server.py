@@ -35,7 +35,12 @@ Types / bodies:
   23 BOX_ACK    op_id u32, op u8 (1 remove, 2 add), status u8, pad 2, pid u32                    (12)
   24 DEX        493 bytes, one per species: bits0-1 GET_STATUS, 4 male, 8 female, 16/32 shiny m/f (493)
   25 DEX_SYNC   493 bytes union (relay -> game, applied with ZukanWork::SetPoke)                 (493)
-  26 EMOTE      from_slot u8, emote u8, pad 2 (remote clone does a 250 ms hop)                   (4)
+  26 EMOTE      from_slot u8, emote u8, pad 2 (v0.5: native BDSP balloon above the clone + 250 ms hop) (4)
+ v0.5.0:
+  27 TEAM_REQ   req_id u32  (relay -> game: send your live party for a PvP challenge)            (4)
+  28 TEAM_DATA  req_id u32, idx u8, status u8, count u8, pad u8, species u16, pad u16, pid u32, data 344s (360)
+ Duplicate names: a second game player whose name matches an existing one (case-insensitive) is renamed "Name (2)"
+ and companions get {"op":"warning"}; companions are matched to their game by name, then by same host IP.
 Status codes: 0 ok, 1 not ready (battle/no field), 2 invalid, 3 bag full, 4 mismatch, 5 other zone,
   6 last usable Pokemon, 7 walking partner.
 Run:  python relay_server.py --port 27015
@@ -72,6 +77,10 @@ BOX_REMOVE_B = struct.Struct("<IBxxxI")   # op_id, party idx, pid               
 BOX_ADD_H = struct.Struct("<IBxxxI")      # op_id, 0, pid + 344s                           (356)
 BOX_ACK_B = struct.Struct("<IBBxxI")      # op_id, op (1 remove / 2 add), status, pid     (12)
 EMOTE_B = struct.Struct("<BBxx")          # from slot, emote code                          (4)
+TEAM_REQ, TEAM_DATA = 27, 28
+TEAM_REQ_B = struct.Struct("<I")
+TEAM_DATA_H = struct.Struct("<IBBBxHxxI")  # req_id, idx, status, count, species, pid + 344s (360)
+PVP_RETRY, PVP_TIMEOUT = 2.0, 15.0
 # v0.4.1: 45 s. The plugin only runs its full network pump in the overworld; during battles/menus/cutscenes it sends PING
 # every 3 s (Sequencer::Update keep-alive), but a long loading screen must not drop a player (2 -> 0 -> 2).
 TIMEOUT = 45.0
@@ -152,6 +161,8 @@ class Relay:
         self.dex_union = {}  # room -> bytes
         self.dex_recent = {}  # room -> [(species, status, name)]
         self.dex_enabled = {}  # room -> bool
+        self.pvp = {}  # req id -> {"room","challenger","target","count","mons":{idx:(species,pid,data)},"t","last_send"}
+        self.pvp_dir = os.path.join(os.path.dirname(self.backup_dir), "pvp_teams")
 
     # ---------- helpers ----------
     def _id(self):
@@ -165,15 +176,31 @@ class Relay:
         return self._comp_out(room, pack_json(RELAY_SLOT, room, obj))
 
     def roster(self, room):
-        return {"op": "roster", "players": [{"slot": s, "name": m["name"], "sex": m["sex"]} for s, m in sorted(self.rooms.get(room, {}).items())]}
+        players = []
+        for s, m in sorted(self.rooms.get(room, {}).items()):
+            st = parse_status(m["status"]) if m.get("status") else None
+            pt = parse_party(m["party"]) if m.get("party") else None
+            players.append({"slot": s, "name": m["name"], "base_name": m.get("base_name", m["name"]), "renamed": m.get("base_name", m["name"]) != m["name"],
+                            "host": m["addr"][0], "sex": m["sex"], "follower": CS.follower_of(pt, st)})
+        names = [p["base_name"].lower() for p in players]
+        return {"op": "roster", "players": players, "duplicate_names": len(names) != len(set(names))}
 
-    def _resolve_me(self, room, comp, msg):
+    def _resolve_me(self, room, comp, msg, addr=None):
+        """v0.5.0: explicit slot > unique exact name > same-name (incl. auto-renamed 'Name (2)') on the companion's host IP.
+        Never guesses between two equally good candidates."""
         members = self.rooms.get(room, {})
         if isinstance(msg.get("me"), int) and msg["me"] in members:
             return msg["me"]
-        for s, m in members.items():
-            if m["name"].lower() == comp["name"].lower():
-                return s
+        cn = comp["name"].lower()
+        exact = [s for s, m in members.items() if m["name"].lower() == cn]
+        base = [s for s, m in members.items() if m.get("base_name", m["name"]).lower() == cn]
+        cands = exact if len(exact) == 1 and len(base) <= 1 else (base or exact)
+        if len(cands) == 1:
+            return cands[0]
+        if len(cands) > 1 and addr is not None:
+            same = [s for s in cands if members[s]["addr"][0] == addr[0]]
+            if len(same) == 1:
+                return same[0]
         return None
 
     # ---------- packet entry ----------
@@ -213,7 +240,16 @@ class Relay:
                 if not free:
                     return [(pack(FULL, 0xFF, room), addr)]
                 mine = free[0]
-            members[mine] = {"addr": addr, "last": now, "name": name, "avatar": avatar, "sex": sex, "state": None, "party": None, "status": None, "party_t": 0.0, "dex": None}
+            base = name
+            prev = members.get(mine)
+            if prev and prev.get("base_name") == base:
+                name = prev["name"]  # re-HELLO keeps the disambiguated name
+            else:
+                name = CS.dedupe_name(base, [m["name"] for s, m in members.items() if s != mine])
+            members[mine] = {"addr": addr, "last": now, "name": name, "base_name": base, "avatar": avatar, "sex": sex, "state": None, "party": None, "status": None, "party_t": 0.0, "dex": None}
+            if name != base:
+                out += self._event(room, {"op": "warning", "kind": "duplicate_name", "slot": mine, "name": name, "base_name": base,
+                                          "text": f"Both players picked the name '{base}' - the second one is shown as '{name}'. Give yourselves different names in the Setup tab and click Install to Ryujinx again."})
             out.append((pack(WELCOME, mine, room, WELCOME_B.pack(mine, MAX_PER_ROOM)), addr))
             for s, m in members.items():
                 if s != mine and m["state"]:
@@ -264,6 +300,8 @@ class Relay:
             out += self._event(room, {"op": "warp_ack", "id": rid, "slot": slot, "status": st, "status_text": STATUS_TEXT.get(st, str(st))})
         elif ptype in (BOX_DATA, BOX_ACK):
             out += self._box_from_game(room, slot, ptype, body)
+        elif ptype == TEAM_DATA and len(body) >= TEAM_DATA_H.size + PKM_SIZE:
+            out += self._pvp_from_game(room, slot, body)
         elif ptype == DEX and len(body) >= CS.DEX_N:
             out += self._dex_from_game(room, slot, bytes(body[:CS.DEX_N]))
         elif ptype == BYE:
@@ -275,12 +313,14 @@ class Relay:
     # ---------- companion commands ----------
     def _companion_cmd(self, room, c, addr, msg):
         op = msg.get("op"); members = self.rooms.get(room, {})
-        me = self._resolve_me(room, c, msg)
+        me = self._resolve_me(room, c, msg, addr)
         err = lambda text: [(pack_json(RELAY_SLOT, room, {"op": "error", "for": op, "text": text}), addr)]
         if op == "gift":
             to = msg.get("to"); kind = msg.get("kind"); amount = msg.get("amount"); item = msg.get("item", 0)
             if to not in members:
                 return err("that player is not connected")
+            if to == me:
+                return err("that's your own player - pick your brother (both of you may be using the same name)")
             if kind not in ("money", "item") or not isinstance(amount, int) or not isinstance(item, int):
                 return err("bad gift")
             if kind == "money" and not 1 <= amount <= MONEY_MAX:
@@ -297,7 +337,9 @@ class Relay:
             to = msg.get("to")
             if me is None or me not in members:
                 return err("your game is not connected (companion name must match your in-game co-op name)")
-            if to not in members or to == me or not members[to]["state"]:
+            if to == me:
+                return err("that's your own player - pick your brother (both of you may be using the same name)")
+            if to not in members or not members[to]["state"]:
                 return err("brother's position unknown")
             st = parse_state(members[to]["state"])
             rid = self._id()
@@ -329,7 +371,11 @@ class Relay:
             if me in members:
                 pkt = pack(EMOTE, RELAY_SLOT, room, EMOTE_B.pack(me, code))
                 out += [(pkt, o["addr"]) for s, o in members.items() if s != me]
-            return out + self._event(room, {"op": "emote", "from": me, "from_name": frm, "emote": key, "icon": icon, "label": label})
+            bl = CS.balloon_for(key)
+            return out + self._event(room, {"op": "emote", "from": me, "from_name": frm, "emote": key, "icon": icon, "label": label,
+                                            "balloon": bl[1] if bl else None})
+        if op == "pvp_challenge":
+            return self._pvp_cmd(room, me, msg, err)
         return []
 
     # ---------- v0.4 shared PC box ----------
@@ -461,6 +507,89 @@ class Relay:
                 continue
             if now - o["last_send"] >= TRADE_RETRY:
                 o["last_send"] = now; out += self._box_send(o)
+        return out
+
+    # ---------- v0.5.0 PvP: fetch brother's live team ----------
+    def _pvp_cmd(self, room, me, msg, err):
+        members = self.rooms.get(room, {})
+        if me is None or me not in members:
+            return err("your game is not connected (companion name must match your in-game co-op name)")
+        to = msg.get("to")
+        if to is None:
+            others = [s for s in members if s != me]
+            to = others[0] if len(others) == 1 else None
+        if to == me:
+            return err("you can't challenge yourself - pick your brother (both of you may be using the same name)")
+        if to not in members:
+            return err("brother is not connected")
+        if any(p["room"] == room and p["challenger"] == me for p in self.pvp.values()):
+            return err("a PvP challenge is already in progress")
+        rid = self._id(); now = self.clock()
+        p = {"id": rid, "room": room, "challenger": me, "target": to, "count": None, "mons": {}, "t": now, "last_send": now}
+        self.pvp[rid] = p
+        return self._pvp_send(p) + self._event(room, {"op": "pvp_status", "id": rid, "phase": "requesting", "challenger": me, "target": to,
+                                                       "text": f"{members[me]['name']} challenged {members[to]['name']} - fetching the live team..."})
+
+    def _pvp_send(self, p):
+        m = self.rooms.get(p["room"], {}).get(p["target"])
+        return [(pack(TEAM_REQ, RELAY_SLOT, p["room"], TEAM_REQ_B.pack(p["id"])), m["addr"])] if m else []
+
+    def _pvp_from_game(self, room, slot, body):
+        rid, idx, st, count, species, pid = TEAM_DATA_H.unpack_from(body)
+        p = self.pvp.get(rid)
+        if not p or p["room"] != room or p["target"] != slot:
+            return []
+        if st != 0 and idx == 0xFF:
+            return self._pvp_finish(p, False, f"brother's game is not ready ({STATUS_TEXT.get(st, st)}) - try again in the overworld")
+        if not 1 <= count <= 6 or idx >= count:
+            return []
+        p["count"] = count
+        data = bytes(body[TEAM_DATA_H.size:TEAM_DATA_H.size + PKM_SIZE])
+        if st == 0 and struct.unpack_from("<I", data)[0] == pid and species:
+            p["mons"][idx] = (species, pid, data)
+        else:
+            p["mons"][idx] = None  # egg / unreadable slot: skipped
+        if len(p["mons"]) >= count:
+            return self._pvp_save(p)
+        return []
+
+    def _pvp_save(self, p):
+        members = self.rooms.get(p["room"], {})
+        tname = members.get(p["target"], {}).get("name", f"slot{p['target']}")
+        safe = "".join(ch for ch in tname if ch.isalnum() or ch in "-_") or "brother"
+        d = os.path.join(self.pvp_dir, f"{time.strftime('%Y%m%d-%H%M%S')}_req{p['id']}_{safe}")
+        os.makedirs(d, exist_ok=True)
+        mons = []
+        for i in sorted(p["mons"]):
+            v = p["mons"][i]
+            if not v:
+                continue
+            species, pid, data = v
+            fn = os.path.join(d, f"slot{i + 1}_species{species}.pb8")
+            with open(fn, "wb") as f:
+                f.write(data)
+            mons.append({"idx": i, "species": species, "pid": pid, "file": fn})
+        p["files"] = mons; p["dir"] = d
+        if not mons:
+            return self._pvp_finish(p, False, "brother's party had no battle-ready Pokemon")
+        return self._pvp_finish(p, True, f"got {tname}'s live team ({len(mons)} Pokemon, exact .pb8). In-game battle launch is not in v0.5.0 - "
+                                          f"open the files in PKHeX / import to Showdown, or wait for the in-game version.", mons=mons, dir=d)
+
+    def _pvp_finish(self, p, ok, text, **extra):
+        self.pvp.pop(p["id"], None)
+        ev = {"op": "pvp_team", "id": p["id"], "ok": ok, "challenger": p["challenger"], "target": p["target"], "text": text}
+        ev.update(extra)
+        return self._event(p["room"], ev)
+
+    def _pvp_tick(self):
+        now = self.clock(); out = []
+        for p in list(self.pvp.values()):
+            if p["target"] not in self.rooms.get(p["room"], {}):
+                out += self._pvp_finish(p, False, "brother disconnected"); continue
+            if now - p["t"] > PVP_TIMEOUT:
+                out += self._pvp_finish(p, False, "brother's game didn't answer (needs v0.5.0 with PvP enabled, and must be in the overworld)"); continue
+            if now - p["last_send"] >= PVP_RETRY:
+                p["mons"] = {}; p["last_send"] = now; out += self._pvp_send(p)
         return out
 
     # ---------- v0.4 shared pokedex ----------
@@ -686,6 +815,7 @@ class Relay:
             if room in self.rooms:
                 out += self._trade_tick(room)
         out += self._box_tick()
+        out += self._pvp_tick()
         return out
 
 

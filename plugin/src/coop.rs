@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 pub const ST_OK: u8 = 0; pub const ST_NOT_READY: u8 = 1; pub const ST_INVALID: u8 = 2;
 pub const ST_FULL: u8 = 3; pub const ST_MISMATCH: u8 = 4; pub const ST_OTHER_ZONE: u8 = 5;
 pub const ST_LAST_MON: u8 = 6; pub const ST_FOLLOWER: u8 = 7;
-pub const SF_AURA: u8 = 2; // Status.flags bit: proximity aura active
+pub const SF_AURA: u8 = 2;
+pub const SF_NO_FOLLOWER: u8 = 4; // v0.5.0: follower=0 in the ini -> relay/app hide our walking partner // Status.flags bit: proximity aura active
 pub const AURA_RANGE: f32 = 7.0;
 pub const PF_PRESENT: u8 = 1; pub const PF_SHINY: u8 = 2; pub const PF_EGG: u8 = 4; pub const PF_FAINTED: u8 = 8;
 
@@ -18,6 +19,14 @@ static mut LAST_DEX: Option<Instant> = None;
 static mut DEX_SENT: Option<(Box<[u8; net::DEX_N]>, Instant)> = None;
 static mut DEX_APPLY: Option<(Box<[u8; net::DEX_N]>, usize)> = None;
 static mut AURA_ON: bool = false;
+/// v0.5.0: extra TEAM_DATA replies produced by one TeamReq (main thread only).
+struct TeamExtra;
+static mut TEAM_EXTRA_V: Vec<Reply> = Vec::new();
+static TEAM_EXTRA: TeamExtra = TeamExtra;
+impl TeamExtra {
+    fn with_vec(&self, v: Vec<Reply>) { unsafe { *core::ptr::addr_of_mut!(TEAM_EXTRA_V) = v; } }
+    fn take(&self) -> Vec<Reply> { unsafe { core::mem::take(&mut *core::ptr::addr_of_mut!(TEAM_EXTRA_V)) } }
+}
 
 /// Deposit guard (pure logic, mirrored by relay/coop_logic.py tests): keep >= 1 Pokemon, keep >= 1 usable
 /// (non-egg, non-fainted) Pokemon, and never shift the walking partner (only slots above it may leave).
@@ -133,6 +142,26 @@ unsafe fn exec(cmd: Cmd, player: game::Ptr, zone: i32, battling: bool) -> Reply 
                 Some(_) => Reply::BoxAck { id, op: 1, status: ST_MISMATCH, pid },
             }
         }
+        // v0.5.0 PvP: read-only snapshot of the live party (same cp_serialize path as Trades / Shared Box). Never modifies anything.
+        Cmd::TeamReq { id } => {
+            let mut out: Vec<Reply> = Vec::new();
+            let p = game::party();
+            let count = game::party_count(p).min(6) as u8;
+            if battling || p.is_null() || count == 0 {
+                return Reply::TeamData { id, idx: 0xFF, status: ST_NOT_READY, count: 0, species: 0, pid: 0, data: Box::new([0u8; FULL_SIZE]) };
+            }
+            for i in 0..count {
+                let m = game::party_member(p, i as usize);
+                let mut data = Box::new([0u8; FULL_SIZE]);
+                if m.is_null() || game::cp_is_null(m) || game::cp_egg(m) || !game::cp_serialize(m, &mut data) {
+                    out.push(Reply::TeamData { id, idx: i, status: ST_INVALID, count, species: 0, pid: 0, data }); continue;
+                }
+                out.push(Reply::TeamData { id, idx: i, status: ST_OK, count, species: game::cp_monsno(m).clamp(0, 0xFFFF) as u16, pid: game::cp_pid(m), data });
+            }
+            let last = out.pop().unwrap();
+            TEAM_EXTRA.with_vec(out);
+            last
+        }
         Cmd::BoxAdd { id, pid, data } => {
             if battling { return Reply::BoxAck { id, op: 2, status: ST_NOT_READY, pid }; }
             if find_pid(pid).is_some() { return Reply::BoxAck { id, op: 2, status: ST_OK, pid }; } // idempotent retry
@@ -155,10 +184,11 @@ pub unsafe fn tick(player: game::Ptr, zone: i32) {
         if s.cmds.is_empty() { break; }
         let c = s.cmds.remove(0);
         let r = exec(c, player, zone, battling);
+        s.replies.append(&mut TEAM_EXTRA.take());
         s.replies.push(r);
     }
     if !battling { aura_tick(s, player, zone); dex_tick(s); }
-    if let Some(slot) = s.hops.pop() { crate::remote::hop(slot); }
+    if let Some((slot, code)) = s.hops.pop() { crate::remote::emote(slot, code); }
     let due = LAST_SNAP.map(|t| t.elapsed() >= Duration::from_millis(1000)).unwrap_or(true);
     if due && !battling {
         LAST_SNAP = Some(Instant::now());
@@ -166,7 +196,7 @@ pub unsafe fn tick(player: game::Ptr, zone: i32) {
         let pos: V3 = game::rd(player, game::off::POS);
         let fi = game::follow_index();
         s.status = Some(Status { money: game::money().max(0) as u32, badges: game::badges(), sex: game::player_sex() as u8,
-                                 fashion: game::fashion().clamp(0, 255) as u8, flags: 1 | if AURA_ON { SF_AURA } else { 0 }, zone: zone as u16, pos: [pos.x, pos.y, pos.z] });
+                                 fashion: game::fashion().clamp(0, 255) as u8, flags: 1 | if AURA_ON { SF_AURA } else { 0 } | if net::FEAT_FOLLOWER.load(std::sync::atomic::Ordering::Relaxed) { 0 } else { SF_NO_FOLLOWER }, zone: zone as u16, pos: [pos.x, pos.y, pos.z] });
         s.party = Some((party, count, if (0..6).contains(&fi) { fi as u8 } else { 0xFF }));
     }
 }

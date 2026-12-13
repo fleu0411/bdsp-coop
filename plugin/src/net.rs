@@ -17,12 +17,16 @@ const T_WARP: u8 = 16; const T_WARP_ACK: u8 = 17;
 // v0.4 (type 20 = companion JSON, never sent to games)
 const T_BOX_REQ: u8 = 18; const T_BOX_DATA: u8 = 19; const T_BOX_REMOVE: u8 = 21; const T_BOX_ADD: u8 = 22; const T_BOX_ACK: u8 = 23;
 const T_DEX: u8 = 24; const T_DEX_SYNC: u8 = 25; const T_EMOTE: u8 = 26;
+// v0.5.0: PvP team fetch (relay asks a game for its live party as .pb8, one TEAM_DATA per slot)
+const T_TEAM_REQ: u8 = 27; const T_TEAM_DATA: u8 = 28;
 pub const DEX_N: usize = crate::game::DEX_MAX;
 use std::sync::atomic::{AtomicBool, Ordering};
 pub static FEAT_BOX: AtomicBool = AtomicBool::new(false);
 pub static FEAT_DEX: AtomicBool = AtomicBool::new(false);
 pub static FEAT_AURA: AtomicBool = AtomicBool::new(false);
 pub static FEAT_EMOTES: AtomicBool = AtomicBool::new(false);
+pub static FEAT_BALLOONS: AtomicBool = AtomicBool::new(false);
+pub static FEAT_FOLLOWER: AtomicBool = AtomicBool::new(true);
 const FULL: usize = crate::game::FULL_SIZE;
 /// v0.4.1: client rejoins if the relay has been silent this long (relay TIMEOUT is 45 s; PING every 3 s keeps both sides alive).
 const RELAY_SILENCE_SECS: u64 = 50;
@@ -44,6 +48,7 @@ pub enum Cmd {
     BoxReq { id: u32, idx: u8, expect_pid: u32 },
     BoxRemove { id: u32, idx: u8, pid: u32 },
     BoxAdd { id: u32, pid: u32, data: Box<[u8; FULL]> },
+    TeamReq { id: u32 },
 }
 pub enum Reply {
     GiftAck { id: u32, status: u8, kind: u8, item: u16, amount: u32 },
@@ -52,6 +57,7 @@ pub enum Reply {
     WarpAck { id: u32, status: u8 },
     BoxData { id: u32, idx: u8, status: u8, species: u16, pid: u32, data: Box<[u8; FULL]> },
     BoxAck { id: u32, op: u8, status: u8, pid: u32 },
+    TeamData { id: u32, idx: u8, status: u8, count: u8, species: u16, pid: u32, data: Box<[u8; FULL]> },
 }
 
 pub struct Shared {
@@ -59,7 +65,7 @@ pub struct Shared {
     pub status: Option<Status>, pub party: Option<([PartyEntry; 6], u8, u8)>,
     pub cmds: Vec<Cmd>, pub replies: Vec<Reply>,
     /// v0.4: local dex snapshot to send, union from the relay to apply, emote hops per slot.
-    pub dex_out: Option<Box<[u8; DEX_N]>>, pub dex_in: Option<Box<[u8; DEX_N]>>, pub hops: Vec<u8>,
+    pub dex_out: Option<Box<[u8; DEX_N]>>, pub dex_in: Option<Box<[u8; DEX_N]>>, pub hops: Vec<(u8, u8)>,
 }
 impl Shared {
     pub fn new() -> Shared { Shared { local: None, remotes: HashMap::new(), my_slot: 0xFF, status: None, party: None, cmds: Vec::new(), replies: Vec::new(), dex_out: None, dex_in: None, hops: Vec::new() } }
@@ -67,7 +73,8 @@ impl Shared {
 pub static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
 
 pub struct Config { pub server: String, pub room: String, pub name: String, pub render: bool, pub gifts: bool, pub trades: bool, pub warp: bool,
-                   pub shared_box: bool, pub shared_dex: bool, pub aura: bool, pub emotes: bool }
+                   pub shared_box: bool, pub shared_dex: bool, pub aura: bool, pub emotes: bool,
+                   pub balloons: bool, pub follower: bool, pub pvp: bool }
 
 pub fn load_config() -> Option<Config> {
     // v0.3.4: never touch "sd:" unless our mount succeeded (unmounted sd: => game abort).
@@ -90,6 +97,7 @@ pub fn load_config() -> Option<Config> {
         name: map.get("name").cloned().unwrap_or_else(|| "Trainer".into()),
         render: on("render"), gifts: on("gifts"), trades: on("trades"), warp: on("warp"),
         shared_box: on("shared_box"), shared_dex: on("shared_dex"), aura: on("aura"), emotes: on("emotes"),
+        balloons: on("balloons"), follower: on("follower"), pvp: on("pvp"),
     })
 }
 
@@ -131,6 +139,11 @@ fn encode_reply(r: &Reply, slot: u8, room: &str) -> Vec<u8> {
             let mut p = header(T_BOX_ACK, slot, room);
             p.extend_from_slice(&id.to_le_bytes()); p.push(*op); p.push(*status); p.extend_from_slice(&[0, 0]); p.extend_from_slice(&pid.to_le_bytes()); p
         }
+        Reply::TeamData { id, idx, status, count, species, pid, data } => {
+            let mut p = header(T_TEAM_DATA, slot, room);
+            p.extend_from_slice(&id.to_le_bytes()); p.push(*idx); p.push(*status); p.push(*count); p.push(0);
+            p.extend_from_slice(&species.to_le_bytes()); p.extend_from_slice(&[0, 0]); p.extend_from_slice(&pid.to_le_bytes()); p.extend_from_slice(&data[..]); p
+        }
     }
 }
 
@@ -156,6 +169,8 @@ pub fn start(cfg: Config, avatar: u8, sex: u8) -> bool {
     println!("[bdsp_coop] connecting to {} room {} (main-thread pump, no extra threads)", cfg.server, cfg.room);
     FEAT_BOX.store(cfg.shared_box, Ordering::Relaxed); FEAT_DEX.store(cfg.shared_dex, Ordering::Relaxed);
     FEAT_AURA.store(cfg.aura, Ordering::Relaxed); FEAT_EMOTES.store(cfg.emotes, Ordering::Relaxed);
+    FEAT_BALLOONS.store(cfg.balloons, Ordering::Relaxed); FEAT_FOLLOWER.store(cfg.follower, Ordering::Relaxed);
+    println!("[bdsp_coop] v0.5 features: balloons={} follower={} pvp={}", cfg.balloons, cfg.follower, cfg.pvp);
     println!("[bdsp_coop] v0.4 features: shared_box={} shared_dex={} aura={} emotes={}", cfg.shared_box, cfg.shared_dex, cfg.aura, cfg.emotes);
     let now = Instant::now();
     unsafe { *core::ptr::addr_of_mut!(CLIENT) = Some(Client { sock, cfg, avatar, sex, slot: 0xFF, seq: 0, last_hello: now - Duration::from_secs(5),
@@ -288,8 +303,10 @@ impl Client {
                         if let Ok(mut g) = SHARED.lock() { if let Some(s) = g.as_mut() { s.dex_in = Some(d); } }
                     }
                     T_EMOTE if body.len() >= 2 && from == 0xFE && cfg.emotes => {
-                        if let Ok(mut g) = SHARED.lock() { if let Some(s) = g.as_mut() { if s.hops.len() < 8 { s.hops.push(body[0]); } } }
+                        if let Ok(mut g) = SHARED.lock() { if let Some(s) = g.as_mut() { if s.hops.len() < 8 { s.hops.push((body[0], body[1])); } } }
                     }
+                    // v0.5.0: brother's PvP challenge asks for our live party (.pb8); only if pvp=1 in our ini
+                    T_TEAM_REQ if body.len() >= 4 && from == 0xFE && cfg.pvp => push_cmd(Cmd::TeamReq { id: u32at(body, 0) }),
                     _ => {}
                 }
             }
@@ -303,3 +320,4 @@ impl Client {
 }
 
 pub use crate::smooth::state_is_newer;
+

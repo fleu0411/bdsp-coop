@@ -39,7 +39,7 @@ def mon_label(m):
 class LiveState:
     """Tracks every player's latest party/status and turns diffs into activity-feed events."""
     def __init__(self):
-        self.names = {}; self.party = {}; self.status = {}; self.state = {}
+        self.names = {}; self.party = {}; self.status = {}; self.state = {}; self.players = {}; self.dup_names = False
         self.seen = {}  # slot -> {pid: dict}
 
     def name(self, slot):
@@ -239,6 +239,16 @@ class Dashboard:
             op = msg.get("op")
             if op == "roster":
                 self.live.names = {p["slot"]: p["name"] for p in msg["players"]}
+                self.live.players = {p["slot"]: p for p in msg["players"]}
+                self.live.dup_names = bool(msg.get("duplicate_names"))
+            elif op == "warning":
+                evs = [{"type": "error", "text": "WARNING: " + msg["text"]}]
+            elif op == "pvp_status":
+                evs = [{"type": "pvp", "text": "Battle: " + msg["text"]}]
+            elif op == "pvp_team":
+                self.pvp_team = msg
+                mons = ", ".join(species_name(m["species"]) for m in msg.get("mons", []))
+                evs = [{"type": "pvp", "text": ("Battle: " + msg["text"] + (f" Team: {mons}" if mons else "")) if msg["ok"] else "Battle FAILED: " + msg["text"]}]
             elif op == "trade_state":
                 self.trade = msg
                 if msg.get("note"): evs = [{"type": "trade", "text": "Trade: " + msg["note"]}]
@@ -263,6 +273,7 @@ class Dashboard:
                        for r in msg.get("recent", []) if (r["species"], r["status"]) not in old][-5:]
             elif op == "emote":
                 e = dict(msg, t=time.time()); self.emotes.append(e); del self.emotes[:-50]
+                if msg.get("balloon"): msg = dict(msg, label=f"{msg['label']} (in-game {msg['balloon']} balloon)")
                 self.banner = {"text": f"{msg['from_name']}: {msg['icon']} {msg['label']}", "until": time.time() + 3.0}
                 evs = [{"type": "emote", "text": f"{msg['from_name']} {msg['icon']} {msg['label']}"}]
             elif op == "error":
@@ -271,3 +282,26 @@ class Dashboard:
         for e in evs: extra += self.soul.on_event(e)
         self.add(evs + extra)
         return evs + extra
+
+
+def resolve_me_brother(names, my_name, pick=None):
+    """v0.5.0 duplicate-name safeguard for the companion app.
+    names: {slot: name} from the relay roster; my_name: Setup-tab name; pick: slot the user chose as brother (or None).
+    Returns (me, brother, warning). brother is NEVER me; when names collide or don't match, we refuse to guess and warn."""
+    mine = [s for s, n in names.items() if n.lower() == (my_name or "").strip().lower()]
+    me = mine[0] if len(mine) == 1 else None
+    warn = None
+    base = {}
+    for s, n in names.items():
+        b = n.rsplit(" (", 1)[0].lower() if n.endswith(")") and " (" in n else n.lower()
+        base.setdefault(b, []).append(s)
+    if any(len(v) > 1 for v in base.values()):
+        warn = "Both players picked the same name - give yourselves different names in Setup and click Install to Ryujinx again (pick your brother below meanwhile)."
+    if me is None and names:
+        warn = warn or f"Your Setup name '{my_name}' doesn't match any connected player ({', '.join(names.values())}). Fix the name or pick your brother below."
+    others = [s for s in sorted(names) if s != me]
+    if pick is not None and pick in names and pick != me:
+        return me, pick, warn
+    if me is None:
+        return None, (others[0] if len(others) == 1 and len(names) == 1 else None), warn
+    return me, (others[0] if len(others) == 1 else None), warn

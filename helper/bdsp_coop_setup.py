@@ -15,9 +15,10 @@ import relay_server  # noqa: E402  (bundled into the exe by PyInstaller)
 import coop_logic as L  # noqa: E402
 import coop_shared as CS  # noqa: E402
 
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 TABS = ["Setup", "Live Co-op", "Sinnoh Map", "Shared Box", "Soul-Link", "Gift", "Trade"]
-FEATURES = [("shared_box", "Shared PC Box"), ("shared_dex", "Shared Pokedex"), ("aura", "Proximity Aura (slow heal near brother)"), ("emotes", "Emotes")]
+FEATURES = [("shared_box", "Shared PC Box"), ("shared_dex", "Shared Pokedex"), ("aura", "Proximity Aura (slow heal near brother)"), ("emotes", "Emotes"),
+            ("balloons", "In-game emotion balloons"), ("follower", "Walking Pokemon sync"), ("pvp", "PvP (share my team for Battle)")]
 DATA_DIR = os.path.join(os.path.expanduser("~"), "BDSPCoop")
 
 TID = "0100000011d90000"
@@ -203,6 +204,18 @@ class App:
         for key in CS.EMOTE_ORDER:
             code, icon, label = CS.EMOTES[key]
             tk.Button(erow, text=f"{icon} {label}", command=lambda k=key: self.send({"op": "emote", "emote": k}), bg="#3a3c42", fg=FG, relief="flat", padx=6).pack(side="left", padx=2)
+        crow = tk.Frame(w, bg=BG); crow.pack(fill="x", padx=10, pady=2)
+        tk.Label(crow, text="Callouts:", bg=BG, fg=MUTED).pack(side="left")
+        for key in CS.CALLOUT_ORDER[:8]:
+            code, icon, label = CS.EMOTES[key]
+            tk.Button(crow, text=f"{icon} {label}", command=lambda k=key: self.send({"op": "emote", "emote": k}), bg="#3a3c42", fg=FG, relief="flat", padx=4).pack(side="left", padx=1)
+        brow = tk.Frame(w, bg=BG); brow.pack(fill="x", padx=10, pady=2)
+        tk.Button(brow, text="\u2694 Battle Brother's Team", command=self.do_pvp, bg=RED, fg="white", relief="flat", padx=8).pack(side="left")
+        tk.Label(brow, text="  Brother is:", bg=BG, fg=MUTED).pack(side="left")
+        self.brother_pick = tk.StringVar(value="auto")
+        self.pick_menu = tk.OptionMenu(brow, self.brother_pick, "auto"); self.pick_menu.configure(bg="#3a3c42", fg=FG, relief="flat", highlightthickness=0); self.pick_menu.pack(side="left", padx=4)
+        self.name_lbl = tk.Label(brow, text="", bg=BG, fg=ERR, wraplength=420, justify="left"); self.name_lbl.pack(side="left", padx=6)
+        self.follow_lbl = tk.Label(w, text="", bg=BG, fg=MUTED, anchor="w"); self.follow_lbl.pack(fill="x", padx=12)
         drow = tk.Frame(w, bg=BG); drow.pack(fill="x", padx=10, pady=2)
         self.dex_on = tk.BooleanVar(value=True)
         tk.Checkbutton(drow, text="Shared Pokedex", variable=self.dex_on, command=lambda: self.send({"op": "dex_toggle", "on": self.dex_on.get()}),
@@ -342,12 +355,27 @@ class App:
 
     # ---------------- actions ----------------
     def my_slot(self):
-        me = self.vars["name"].get().strip().lower()
-        return next((s for s, n in self.dash.live.names.items() if n.lower() == me), None)
+        return L.resolve_me_brother(self.dash.live.names, self.vars["name"].get(), self.pick_slot())[0]
+
+    def pick_slot(self):
+        v = getattr(self, "brother_pick", None)
+        if v is None: return None
+        s = v.get().split(":", 1)[0].strip()
+        return int(s) - 1 if s.isdigit() else None
 
     def brother_slot(self):
+        """v0.5.0: never resolves to my own slot; with colliding/mismatched names it uses the explicit pick or returns None."""
+        me, b, warn = L.resolve_me_brother(self.dash.live.names, self.vars["name"].get(), self.pick_slot())
+        self.name_warning = warn
+        return b
+
+    def do_pvp(self):
+        b = self.brother_slot()
+        if b is None: self.dash.add([{"text": "Battle: pick your brother first (names collide or don't match)" if getattr(self, "name_warning", None) else "Battle: brother not connected"}]); return
+        msg = {"op": "pvp_challenge", "to": b}
         me = self.my_slot()
-        return next((s for s in sorted(self.dash.live.names) if s != me), None)
+        if me is not None: msg["me"] = me
+        self.send(msg)
 
     def send(self, obj):
         if not self.client or not self.client.send(obj):
@@ -453,7 +481,28 @@ class App:
             desc.append(f"{self.dash.live.name(int(s))} offers {L.mon_label(m)}{' @item ' + str(m['item']) if m and m['item'] else ''}{' (confirmed)' if int(s) in t.get('confirm', []) else ''}")
         self.trade_lbl.configure(text=f"Trade: {t.get('phase', 'idle')}  " + "  |  ".join(desc) + (f"\n{t['note']}" if t.get("note") else ""), fg=FG)
 
+    def refresh_v05(self):
+        """Brother picker, name warning and walking-Pokemon line (v0.5.0)."""
+        if not hasattr(self, "pick_menu"): return
+        names = self.dash.live.names
+        opts = ["auto"] + [f"{s + 1}: {n}" for s, n in sorted(names.items())]
+        menu = self.pick_menu["menu"]
+        if getattr(self, "_pick_opts", None) != opts:
+            menu.delete(0, "end")
+            for o in opts: menu.add_command(label=o, command=lambda o=o: self.brother_pick.set(o))
+            if self.brother_pick.get() not in opts: self.brother_pick.set("auto")
+            self._pick_opts = opts
+        self.brother_slot()
+        self.name_lbl.configure(text=getattr(self, "name_warning", None) or "")
+        parts = []
+        for s, p in sorted(getattr(self.dash.live, "players", {}).items()):
+            f = p.get("follower")
+            if f: parts.append(f"{p['name']}'s walking partner: {'shiny ' if f['shiny'] else ''}{L.species_name(f['species'])} Lv{f['level']}")
+        self.follow_lbl.configure(text="   ".join(parts))
+
     def tick(self):
+        try: self.refresh_v05()
+        except Exception: pass
         if self.server:
             ps = self.server.players()
             names = ", ".join(f"{n} ({r})" for r, s, n in ps) or "nobody yet"

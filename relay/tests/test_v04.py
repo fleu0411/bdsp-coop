@@ -186,7 +186,7 @@ class MapAndEmoteTests(Base):
         d.process(R.JSON, R.RELAY_SLOT, json.dumps(j).encode())
         self.assertIn("Heart", d.banner["text"]); self.assertIn("Heart", d.feed[-1])
         mk = d.map_marker(0); self.assertEqual((mk["area"], mk["emote"]), ("Jubilife City", "\u2764\ufe0f"))
-        self.assertEqual(len(CS.EMOTES), 7)
+        self.assertEqual(len(CS.EMOTES), 16)  # v0.5.0: +9 balloon callouts
 
 
 class CloneFlickerRegression(unittest.TestCase):
