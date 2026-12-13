@@ -53,6 +53,7 @@ HELLO, WELCOME, STATE, BYE, PEER_LEFT, PING, FULL = 1, 2, 3, 4, 5, 6, 7
 PARTY, STATUS, GIFT, GIFT_ACK, TRADE_REQ, TRADE_DATA, TRADE_COMMIT, TRADE_ACK, WARP, WARP_ACK = range(8, 18)
 JSON = 20
 RELAY_SLOT = 0xFE; COMPANION_BASE = 0x80
+WRONG_ROOM = "Wrong room code or password - ask the host for the Room Code + Password again."
 HDR = struct.Struct("<4sBBBx8s")
 HELLO_B = struct.Struct("<16sBB")
 WELCOME_B = struct.Struct("<BB")
@@ -146,7 +147,8 @@ def parse_state(body):
 
 
 class Relay:
-    def __init__(self, timeout=TIMEOUT, clock=time.monotonic, backup_dir=None, box_root=None):
+    def __init__(self, timeout=TIMEOUT, clock=time.monotonic, backup_dir=None, box_root=None, allowed_room=None):
+        self.allowed_room = allowed_room.upper() if allowed_room else None  # room password check: only this room is served (None = any)
         self.rooms = {}   # room -> {slot: {"addr","last","name","avatar","sex","state","party","status"}}
         self.companions = {}  # room -> {addr: {"slot","name","last"}}
         self.trades = {}  # room -> trade dict
@@ -210,6 +212,9 @@ class Relay:
         if not p:
             return []
         ptype, slot, room, body = p
+        if self.allowed_room and room.upper() != self.allowed_room:
+            if ptype != HELLO: return []
+            return [(pack_json(RELAY_SLOT, room, {"op": "error", "text": WRONG_ROOM}), addr)]
         now = self.clock()
         members = self.rooms.setdefault(room, {})
         comps = self.companions.setdefault(room, {})
@@ -846,10 +851,10 @@ def serve(host, port):
 
 class RelayThread:
     """Runs the relay in a background thread (used by the BDSPCoop.exe 'Start Host Server' button)."""
-    def __init__(self, host="0.0.0.0", port=27015, backup_dir=None, box_root=None):
+    def __init__(self, host="0.0.0.0", port=27015, backup_dir=None, box_root=None, allowed_room=None):
         import threading
         self.host, self.port = host, port
-        self.relay = Relay(backup_dir=backup_dir, box_root=box_root)
+        self.relay = Relay(backup_dir=backup_dir, box_root=box_root, allowed_room=allowed_room)
         self._stop = threading.Event()
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind((host, port))  # raises OSError if the port is busy

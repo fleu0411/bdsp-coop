@@ -1,7 +1,7 @@
-r"""BDSP Co-op companion (v0.4.1) - setup + live co-op dashboard for Ryujinx.
+r"""BDSP Co-op companion (v0.5.1) - setup + live co-op dashboard for Ryujinx.
 Tabs: Setup | Live Co-op | Sinnoh Map | Shared Box | Soul-Link | Gift | Trade.
-HOST (Connor):  Start Host Server -> Install to Ryujinx (uses 127.0.0.1 automatically).
-JOIN (brother): type the host's LAN IP + same room code -> Install to Ryujinx.
+HOST (Connor):  pick a Room Password -> Start Host Server (installs + makes a POKE-... Room Code) -> Copy Invite.
+JOIN (brother): paste the Room Code + Password -> Install to Ryujinx. (A raw ip[:port] still works in the Room Code box.)
 Installs into %APPDATA%\Ryujinx\mods\contents\0100000011d90000\BDSP_Coop\
     exefs\subsdk9                          (Skyline loader, open source)
     romfs\skyline\plugins\libbdsp_coop.nro (co-op plugin)
@@ -12,10 +12,11 @@ import json, os, shutil, socket, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "relay")); sys.path.insert(0, HERE)
 import relay_server  # noqa: E402  (bundled into the exe by PyInstaller)
+import room_invite as RI  # noqa: E402
 import coop_logic as L  # noqa: E402
 import coop_shared as CS  # noqa: E402
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 TABS = ["Setup", "Live Co-op", "Sinnoh Map", "Shared Box", "Soul-Link", "Gift", "Trade"]
 FEATURES = [("shared_box", "Shared PC Box"), ("shared_dex", "Shared Pokedex"), ("aura", "Proximity Aura (slow heal near brother)"), ("emotes", "Emotes"),
             ("balloons", "In-game emotion balloons"), ("follower", "Walking Pokemon sync"), ("pvp", "PvP (share my team for Battle)")]
@@ -48,6 +49,16 @@ def ryujinx_dir():
 def ini_text(ip, port, room, name, features=None):
     feats = "".join(f"{k}={0 if features and features.get(k) is False else 1}\n" for k, _ in FEATURES)
     return f"[coop]\nserver_ip={ip}\nserver_port={port}\nroom={room}\nname={name}\nrender=1\ngifts=1\ntrades=1\nwarp=1\n" + feats
+
+
+def resolve_connection(mode, code_text, password, port, name):
+    """Setup-tab inputs -> (ip, port, room, name). Host = this PC; join = decoded from the Room Code (or a raw ip[:port]). Raises ValueError."""
+    password = (password or "").strip()
+    if mode == "host": ip, port, room = "127.0.0.1", port, RI.room_for(password)
+    else: ip, port, room = RI.resolve_join(code_text, password)
+    err = validate(ip, port, room, name)
+    if err: raise ValueError(err)
+    return ip, str(port), room, name
 
 
 def validate(ip, port, room, name):
@@ -167,15 +178,16 @@ class App:
             tk.Radiobutton(mrow, text=txt, value=val, variable=self.mode, command=self.on_mode, bg=CARD, fg=FG, selectcolor=BG,
                            activebackground=CARD, activeforeground=FG, font=fb).pack(side="left", padx=(0, 14))
         self.vars = {}
-        rows = [("Host's IP", "ip", "127.0.0.1"), ("Port", "port", "27015"), ("Room code", "room", "CONN-01"), ("Your name", "name", "Connor")]
+        self.lbls = {}
+        rows = [("Room Code", "code", ""), ("Room Password", "pw", RI.random_password()), ("Your name", "name", "Connor"), ("Port", "port", str(RI.DEFAULT_PORT))]
         for i, (lbl, key, d) in enumerate(rows, start=1):
-            tk.Label(card, text=lbl, bg=CARD, fg=FG, font=f).grid(row=i, column=0, sticky="e", padx=(0, 8), pady=3)
+            self.lbls[key] = tk.Label(card, text=lbl, bg=CARD, fg=FG, font=f); self.lbls[key].grid(row=i, column=0, sticky="e", padx=(0, 8), pady=3)
             v = tk.StringVar(value=d); self.vars[key] = v
-            e = tk.Entry(card, textvariable=v, width=26, bg=BG, fg=FG, insertbackground=FG, relief="flat", font=f)
+            e = tk.Entry(card, textvariable=v, width=34, bg=BG, fg=FG, insertbackground=FG, relief="flat", font=f)
             e.grid(row=i, column=1, sticky="w", pady=3)
-            if key == "ip": self.ip_entry = e
+            if key == "code": self.code_entry = e
+        self.hint = tk.Label(card, text="", bg=CARD, fg=MUTED, font=f, justify="left", anchor="w", wraplength=620); self.hint.grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
         self.lan = lan_ip()
-        tk.Label(card, text=f"Your LAN IP: {self.lan}   (read this to your brother)", bg=CARD, fg=OK, font=fb).grid(row=5, column=0, columnspan=2, sticky="w", pady=(8, 0))
         frow = tk.Frame(card, bg=CARD); frow.grid(row=6, column=0, columnspan=2, sticky="w", pady=(6, 0))
         self.feat = {}
         for k, txt in FEATURES:
@@ -184,11 +196,32 @@ class App:
         host = tk.Frame(w, bg=CARD, padx=14, pady=10); host.pack(fill="x", padx=12, pady=6); self.host_frame = host
         self.host_btn = tk.Button(host, text="Start Host Server", command=self.toggle_server, bg="#3a3c42", fg=FG, activebackground="#4a4c52", relief="flat", font=fb, padx=12, pady=4)
         self.host_btn.pack(anchor="w")
+        self.inv_row = tk.Frame(host, bg=CARD)
+        self.inv_var = tk.StringVar()
+        tk.Entry(self.inv_row, textvariable=self.inv_var, state="readonly", readonlybackground=BG, fg=OK, relief="flat", font=("Consolas", 13, "bold"), width=28).pack(side="left")
+        tk.Button(self.inv_row, text="Copy Invite", command=self.copy_invite, bg=RED, fg="white", activebackground=RED_DK, relief="flat", font=fb, padx=10).pack(side="left", padx=8)
+        self.inv_note = tk.Label(host, text="", bg=CARD, fg=MUTED, font=f, justify="left", anchor="w", wraplength=620)
         self.host_status = tk.Label(host, text="Server stopped", bg=CARD, fg=MUTED, font=f, justify="left", anchor="w"); self.host_status.pack(anchor="w", pady=(6, 0))
         bot = tk.Frame(w, bg=BG, padx=12, pady=8); bot.pack(fill="x"); self.bot = bot
         tk.Button(bot, text="Install to Ryujinx", command=self.do_install, bg=RED, fg="white", activebackground=RED_DK, activeforeground="white",
                   relief="flat", font=("Segoe UI", 13, "bold"), padx=24, pady=8).pack(fill="x")
         self.msg = tk.Label(bot, text=f"Ryujinx folder: {ryujinx_dir()}", bg=BG, fg=MUTED, font=f, wraplength=640, justify="left"); self.msg.pack(anchor="w", pady=(8, 0))
+        self._pub = None; self.invite = ""
+
+    def connection(self):
+        """-> (ip, port, room, name); shows the problem and returns None on bad input."""
+        v = {k: x.get().strip() for k, x in self.vars.items()}
+        try: return resolve_connection(self.mode.get(), v["code"], v["pw"], v["port"], v["name"])
+        except ValueError as e:
+            self.msg.configure(text=str(e), fg=ERR); self.conn_lbl_set(str(e)); return None
+
+    def conn_lbl_set(self, text):
+        if hasattr(self, "conn_lbl"): self.conn_lbl.configure(text=text, fg=ERR)
+
+    def copy_invite(self):
+        if not self.invite: return
+        self.w.clipboard_clear(); self.w.clipboard_append(RI.invite_text(self.invite, self.vars["pw"].get().strip()))
+        self.msg.configure(text="Invite copied (Room Code + Password) - send it to your brother!", fg=OK)
 
     # ---------------- Live Co-op ----------------
     def build_live(self, w):
@@ -385,10 +418,9 @@ class App:
     def toggle_client(self):
         if self.client:
             self.client.stop(); self.client = None; self.conn_btn.configure(text="Connect dashboard"); return
-        v = {k: x.get().strip() for k, x in self.vars.items()}
-        err = validate(v["ip"], v["port"], v["room"], v["name"])
-        if err: self.conn_lbl.configure(text=err, fg=ERR); return
-        self.client = L.CompanionClient(v["ip"], v["port"], v["room"], v["name"]).start(); self.conn_btn.configure(text="Disconnect")
+        c = self.connection()
+        if not c: return
+        self.client = L.CompanionClient(*c).start(); self.conn_btn.configure(text="Disconnect")
 
     def do_warp(self):
         b = self.brother_slot()
@@ -424,21 +456,48 @@ class App:
             a = self.dash.soul.pairs[sel[0]]["a"]; self.dash.soul.unpair(a[0], a[1])
 
     def on_mode(self):
-        if self.mode.get() == "host":
-            self.vars["ip"].set("127.0.0.1"); self.ip_entry.configure(state="disabled"); self.host_frame.pack(fill="x", padx=12, pady=6, before=self.bot)
-        else:
-            self.ip_entry.configure(state="normal")
-            if self.vars["ip"].get() == "127.0.0.1": self.vars["ip"].set("")
-            if self.server is None: self.host_frame.pack_forget()
+        host = self.mode.get() == "host"
+        if host and getattr(self, "_host_pw", None): self.vars["pw"].set(self._host_pw)
+        if not host:
+            self._host_pw = self.vars["pw"].get(); self.vars["pw"].set("")
+        self.lbls["code"].configure(text="Room Code" if not host else "Room Code (auto)")
+        self.code_entry.configure(state="disabled" if host else "normal")
+        self.hint.configure(text=("Pick a Room Password (or keep the random one), click Start Host Server, then Copy Invite and send it to your brother. "
+                                  "Leave the password blank for an open room." if host else
+                                  "Paste the whole invite your host sent you into Room Code (POKE-...), type the Room Password, then Install. No IP needed."))
+        if host: self.host_frame.pack(fill="x", padx=12, pady=6, before=self.bot)
+        elif self.server is None: self.host_frame.pack_forget()
 
     def toggle_server(self):
         if self.server:
-            self.server.stop(); self.server = None; self.host_btn.configure(text="Start Host Server"); return
+            self.server.stop(); self.server = None; self.host_btn.configure(text="Start Host Server")
+            self.inv_row.pack_forget(); self.inv_note.pack_forget(); self.invite = ""; return
+        c = self.connection()
+        if not c: return
+        ip, port, room, name = c
         try:
-            self.server = relay_server.RelayThread(port=int(self.vars["port"].get()), backup_dir=os.path.join(DATA_DIR, "trade_backups")).start()
-            self.host_btn.configure(text="Stop Host Server")
+            self.server = relay_server.RelayThread(port=int(port), backup_dir=os.path.join(DATA_DIR, "trade_backups"),
+                                                   allowed_room=room if self.vars["pw"].get().strip() else None).start()
         except (OSError, ValueError) as e:
-            self.host_status.configure(text=f"Could not start server: {e}", fg=ERR)
+            self.host_status.configure(text=f"Could not start server: {e}", fg=ERR); return
+        self.host_btn.configure(text="Stop Host Server"); pw = self.vars["pw"].get().strip()
+        self.invite = RI.encode(self.lan, port, pw); self.inv_var.set(self.invite)
+        self.inv_row.pack(anchor="w", pady=(8, 0), after=self.host_btn); self.inv_note.pack(anchor="w", after=self.inv_row)
+        self.inv_note.configure(text="Same Wi-Fi invite ready. Getting your internet invite...", fg=MUTED)
+        self._pub = None
+        def work():
+            pub = RI.public_ip(); ok, m = RI.open_port(int(port), self.lan, ("UDP",)); self._pub = (pub, ok, m)
+        import threading; threading.Thread(target=work, daemon=True).start()
+        self.do_install()  # one click: the host's own game is set up too
+
+    def poll_public(self):
+        if not self._pub or not self.server: return
+        pub, ok, m = self._pub; self._pub = None
+        pw, port = self.vars["pw"].get().strip(), self.server.port
+        if pub:
+            self.invite = RI.encode(pub, port, pw); self.inv_var.set(self.invite)
+            self.inv_note.configure(fg=OK, text=f"Works over the internet. {m}." + ("" if ok else f" If your brother can't join, forward UDP port {port} on your router."))
+        else: self.inv_note.configure(fg=MUTED, text="Offline - this invite works on the same Wi-Fi.")
 
     def refresh(self):
         if self.client:
@@ -501,6 +560,8 @@ class App:
         self.follow_lbl.configure(text="   ".join(parts))
 
     def tick(self):
+        try: self.poll_public()
+        except Exception: pass
         try: self.refresh_v05()
         except Exception: pass
         if self.server:
@@ -515,11 +576,10 @@ class App:
         self.w.after(500, self.tick)
 
     def do_install(self):
-        v = {k: x.get().strip() for k, x in self.vars.items()}
-        err = validate(v["ip"], v["port"], v["room"], v["name"])
-        if err: self.msg.configure(text=err, fg=ERR); return
+        c = self.connection()
+        if not c: return
         try:
-            mod = install(v["ip"], v["port"], v["room"], v["name"], features={k: x.get() for k, x in self.feat.items()})
+            mod = install(*c, features={k: x.get() for k, x in self.feat.items()})
         except Exception as e:  # noqa: BLE001 - show any failure to the user
             self.msg.configure(text=f"Install failed: {e}", fg=ERR); return
         extra = "  Now click Start Host Server too (if you haven't)." if self.mode.get() == "host" and not self.server else ""

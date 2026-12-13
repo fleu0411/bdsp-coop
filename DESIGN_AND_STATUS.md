@@ -266,3 +266,6 @@ NOT done in v0.5.0: launching the in-game trainer battle (BATTLE_SETUP_PARAM / e
 ### 4. Duplicate-name safeguard
 Relay renames a second same-name player "Name (2)", warns companions, resolves the companion's own player by explicit slot > unique name > same host IP, and rejects warp/gift/PvP to yourself. App: resolve_me_brother() never returns me as brother, warns on mismatch/collision, and has a "Brother is:" picker.
 
+
+## v0.5.1 (2026-12-13) - Room Code + Password (no IP typing)
+BDSPCoop.exe Setup tab: host picks a Room Password (random by default) -> Start Host Server (also installs) -> shows a POKE-XXXX-XXXX-XXXX-XXXX Room Code (LAN first, then public IP via ipify + UPnP UDP port-forward) and Copy Invite (code + password). Joiner pastes the invite (or just the code) + password; wrong password is caught instantly (code is XOR-masked + HMAC-tagged, helper/room_invite.py). A raw ip[:port] still works. The Switch plugin is unchanged: the 8-letter room name is derived from the password (room_for) and the host relay only serves that room (Relay.allowed_room), answering others with a "Wrong room code or password" error that the dashboard shows. Blank password = old open CONN-01 behaviour. No gameplay/plugin changes.

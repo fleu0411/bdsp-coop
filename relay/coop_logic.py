@@ -241,6 +241,8 @@ class Dashboard:
                 self.live.names = {p["slot"]: p["name"] for p in msg["players"]}
                 self.live.players = {p["slot"]: p for p in msg["players"]}
                 self.live.dup_names = bool(msg.get("duplicate_names"))
+            elif op == "error":
+                evs = [{"type": "error", "text": msg.get("text", "Server refused the connection")}]
             elif op == "warning":
                 evs = [{"type": "error", "text": "WARNING: " + msg["text"]}]
             elif op == "pvp_status":

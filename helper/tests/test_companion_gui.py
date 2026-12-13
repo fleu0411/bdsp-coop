@@ -60,7 +60,7 @@ class GuiLayout(unittest.TestCase):
             self.assertEqual(app.my_slot(), 0); self.assertEqual(app.brother_slot(), 1)
             self.assertIn("Turtwig", app.trade_lists[1].get(0)); self.assertIn("Turtwig", app.panels[1][1][0][0].cget("text"))
             app.mode.set("join"); app.on_mode(); app.mode.set("host"); app.on_mode()
-            self.assertEqual(app.vars["ip"].get(), "127.0.0.1")
+            self.assertTrue(app.vars["pw"].get()); self.assertEqual(str(app.code_entry.cget("state")), "disabled")
             # v0.4 widgets
             self.assertEqual(len(app.box_cells), 30); self.assertEqual(set(app.feat), {"shared_box", "shared_dex", "aura", "emotes", "balloons", "follower", "pvp"}); app.refresh_v05(); self.assertEqual(app.brother_slot(), 1)
             app.dash.process(R.STATE, 0, R.STATE_B.pack(1, 0, 0, 0, 0.0, 0.0, 0.0, 0.0)); app.dash.process(R.STATE, 1, R.STATE_B.pack(1, 0, 0, 0, 2.0, 0.0, 0.0, 0.0))
@@ -68,6 +68,30 @@ class GuiLayout(unittest.TestCase):
             app.refresh()
             self.assertIn("ACTIVE", app.aura_lbl.cget("text")); self.assertIn("GG", app.banner_lbl.cget("text"))
             self.assertEqual(str(app.map_warp.cget("state")), "normal"); self.assertTrue(app.map_cv.find_withtag("marker"))
+        finally:
+            app.quit()
+
+
+class RoomFlow(unittest.TestCase):
+    def test_host_start_makes_invite_and_join_resolves(self):
+        import room_invite as RI
+        tmp = tempfile.mkdtemp(); os.environ["APPDATA"] = tmp
+        orig = (RI.public_ip, RI.open_port); self.addCleanup(lambda: (setattr(RI, "public_ip", orig[0]), setattr(RI, "open_port", orig[1])))
+        RI.public_ip = lambda *a, **k: "203.0.113.7"; RI.open_port = lambda *a, **k: (True, RI.UPNP_OK)
+        app = S.App()
+        try:
+            app.vars["pw"].set("tester"); app.vars["port"].set("27931"); app.vars["name"].set("Connor")
+            app.toggle_server()
+            self.assertIsNotNone(app.server); self.assertTrue(app.inv_var.get().startswith("POKE-"))
+            import time; time.sleep(0.5); app.poll_public()
+            self.assertEqual(RI.decode(app.inv_var.get(), "tester"), ("203.0.113.7", 27931))
+            ini = open(os.path.join(tmp, "Ryujinx", "sdcard", "bdsp_coop.ini")).read()
+            self.assertIn("server_ip=127.0.0.1", ini); self.assertIn("room=" + RI.room_for("tester").upper(), ini)
+            app.toggle_server(); self.assertIsNone(app.server)
+            app.mode.set("join"); app.on_mode()
+            app.vars["code"].set(RI.invite_text(app.invite or RI.encode("203.0.113.7", 27931, "tester"), "tester")); app.vars["pw"].set("tester")
+            self.assertEqual(app.connection(), ("203.0.113.7", "27931", RI.room_for("tester"), "Connor"))
+            app.vars["pw"].set("bad"); self.assertIsNone(app.connection()); self.assertIn("Wrong password", app.msg.cget("text"))
         finally:
             app.quit()
 
