@@ -6,6 +6,7 @@ mod game;
 mod net;
 mod coop;
 mod sockinit;
+mod sdmount;
 mod remote;
 
 use game::{rva, Ptr};
@@ -51,9 +52,10 @@ unsafe fn fm_encount_start(this: Ptr, kind: i32, tr1: i32, tr2: i32, method: *co
 
 #[skyline::main(name = "bdsp_coop")]
 pub fn main() {
-    println!("[bdsp_coop] v0.3.1 loading (BDSP build F87FC607)");
+    println!("[bdsp_coop] v0.3.2 loading (BDSP build F87FC607)");
     *net::SHARED.lock().unwrap() = Some(net::Shared::new());
     skyline::install_hooks!(fpe_on_update, fpe_on_late_update, fc_unload_field, fm_on_scene_change, fm_on_zone_change, fm_encount_start);
+    sdmount::mount_sd();
     match net::load_config() {
         Some(cfg) => {
             remote::RENDER.store(cfg.render, std::sync::atomic::Ordering::Relaxed);

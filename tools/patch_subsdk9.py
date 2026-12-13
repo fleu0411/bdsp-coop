@@ -9,7 +9,13 @@ nn::init::Start() before the game's SDK runtime is up. That build calls
   0x834  bl start_listen_thread   -> TCP logger thread on port 6969 (nn::socket::Socket/Bind/Listen)
 On Pokemon BDSP 1.0.0 (Ryujinx 1.4.0) nn::socket::Initialize -> CreateClientMonitorByHipc ->
 nn::lmem::AllocateFromExpHeap(NULL heap) => null deref at boot (return address subsdk9+0x5194).
-We NOP those three calls. The logger still works through svcOutputDebugString (Ryujinx Guest log);
+We NOP those three calls.
+
+v0.3.2: skyline_main also calls nn::fs::MountSdCardForDebug("sd") at 0x7DC. That is the first nn::fs use in
+the process, so nn::fs latches its *default* allocator; Unity's nnMain (SwitchPlayer.nss+0x2aa9c8, nnMain+0x98)
+then calls nn::fs::SetAllocator and aborts with ResultFsDefaultAllocatorAlreadyUsed (2002-6459). It is the
+only nn::fs call Skyline makes before the game's MountRom (all other nn::fs calls are in the plugin loader,
+which runs from the MountRom hook). We NOP it too; libbdsp_coop.nro mounts "sd" itself after MountRom. The logger still works through svcOutputDebugString (Ryujinx Guest log);
 the TCP path is guarded by g_loggerInit (never set). libbdsp_coop.nro initializes sockets itself later,
 from its #[skyline::main] (runs after nn::fs::MountRom, when the SDK heap exists).
 
@@ -23,6 +29,7 @@ NOP = bytes.fromhex("1f2003d5")
 PATCHES = {  # text offset: expected original instruction (bl)
     0x7CC: bytes.fromhex("66120094"),  # bl 0x5164 skyline_socket_init
     0x7D0: bytes.fromhex("a1120094"),  # bl 0x5254 setup_socket_hooks
+    0x7DC: bytes.fromhex("3a3f0094"),  # bl nn::fs::MountSdCardForDebug("sd")  (v0.3.2, see below)
     0x834: bytes.fromhex("60120094"),  # bl 0x51b4 start_listen_thread
 }
 

@@ -50,8 +50,11 @@ pub static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
 pub struct Config { pub server: String, pub room: String, pub name: String, pub render: bool, pub gifts: bool, pub trades: bool, pub warp: bool }
 
 pub fn load_config() -> Option<Config> {
-    let text = std::fs::read_to_string("sd:/bdsp_coop.ini")
-        .or_else(|_| std::fs::read_to_string("rom:/bdsp_coop.ini")).ok()?;
+    let (text, src) = match std::fs::read_to_string("sd:/bdsp_coop.ini") {
+        Ok(t) => (t, "sd:/bdsp_coop.ini"),
+        Err(_) => (std::fs::read_to_string("rom:/bdsp_coop.ini").ok()?, "rom:/bdsp_coop.ini"),
+    };
+    println!("[bdsp_coop] config loaded from {}", src);
     let mut map = HashMap::new();
     for line in text.lines() {
         let line = line.trim();

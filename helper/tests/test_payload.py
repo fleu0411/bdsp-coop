@@ -22,6 +22,7 @@ class PatchedSkyline(unittest.TestCase):
         for i in range(3):  # NSO segment hashes must match or the loader rejects it
             self.assertEqual(d[0xA0 + 0x20 * i:0xC0 + 0x20 * i], hashlib.sha256(segs[i]).digest())
         self.assertIsNone(P.patch(d))  # idempotent: already patched
+        self.assertEqual(sorted(P.PATCHES), [0x7CC, 0x7D0, 0x7DC, 0x834])  # sockets x3 + early nn::fs mount
 
     def test_only_three_instructions_differ_from_upstream(self):
         o = open(ORIG, "rb").read()
@@ -33,11 +34,13 @@ class PatchedSkyline(unittest.TestCase):
 
 
 class PluginPayload(unittest.TestCase):
-    def test_nro_is_v031_and_self_inits_sockets(self):
+    def test_nro_is_v032_inits_sockets_and_mounts_sd(self):
         n = open(os.path.join(ROOT, "helper", "payload", "libbdsp_coop.nro"), "rb").read()
         self.assertEqual(n[0x10:0x14], b"NRO0")
-        self.assertIn(b"v0.3.1 loading", n)
+        self.assertIn(b"v0.3.2 loading", n)
         self.assertIn(b"nn::socket initialized by plugin", n)
+        self.assertIn(b"_ZN2nn2fs19MountSdCardForDebugEPKc", n)
+        self.assertIn(b"config loaded from", n)
 
 
 if __name__ == "__main__":

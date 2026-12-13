@@ -180,3 +180,17 @@ Not started (planned after v0.3 is boot-tested).
 - "KernelSvc ControlCodeMemory() = InvalidEnumValue" in the logs comes from Skyline's libnx JIT/virtmem probe in skyline_init. It is non-fatal: execution carried on past it into A64HookInit and the socket call. Skyline hooks are widely used on Ryujinx (e.g. Smash), but this is still the first real BDSP boot, so check the Guest log for '[bdsp_coop] v0.3.1 loading' and 'nn::socket initialized by plugin'.
 - Tests: 31/31 pass, including new checks that the payload subsdk9 differs from upstream only by those three NOPs, that its hashes are valid, and that the nro is v0.3.1.
 
+
+
+---
+# v0.3.2 hotfix — ResultFsDefaultAllocatorAlreadyUsed at boot
+
+**Symptom (Connor's v0.3.1 run on Ryujinx 1.4.0):** the socket fix worked. Skyline now logs "[skyline_main] Beginning initialization", installs its two inline hooks and logs "[DualLogger] Logger initialized". Then "ServiceAm SetTerminateResult: 0x00327602 = ResultFsDefaultAllocatorAlreadyUsed (2002-6459)" appears, and the abort's stack goes nn::fs::detail::Allocate ← SwitchPlayer.nss nnMain+0x98 ← nn::init::Start.
+
+**Root cause (disassembly of the upstream subsdk9 text):** skyline_main (0x7BC) runs before nnMain. At **0x7DC** it calls **nn::fs::MountSdCardForDebug("sd")** (x0 = rodata 0x11128 "sd"; upstream source: nn::fs::MountSdCardForDebug("sd") right before new DualLogger()). That is the first nn::fs use in the process, so nn::fs locks in its default allocator. Unity's nnMain then calls nn::fs::SetAllocator, and nn::fs aborts with 2002-6459. Every other nn::fs call in subsdk9 (OpenFile/GetFileSize/ReadFile/OpenDirectory… at 0x70C8–0xAD48) belongs to the plugin manager (0x6FC0, 0xA9BC, 0xAC90). That code is only reached from the after-romfs task (0x4E8), which Skyline's nn::fs::MountRom hook runs after the game has installed its allocator. So 0x7DC is the **only** pre-nnMain nn::fs call. The two hooks in the log, 0xDB6F100 (nnSdk+0x1EE100) and 0xDCE4110 (nnSdk+0x363110), are skyline_main's A64HookFunction(nn::fs::MountRom) and A64HookFunction(nn::ro::Initialize) calls (0x870, 0x88C). Neither of them touches fs at boot.
+
+**Fix:**
+- subsdk9 now has **4 NOPs** relative to upstream: 0x7CC, 0x7D0 and 0x834 (the sockets fix from v0.3.1) plus **0x7DC (MountSdCardForDebug)**. tools/patch_subsdk9.py regenerates it from the pristine upstream file and checks the exact original bytes.
+- libbdsp_coop.nro (plugin/src/sdmount.rs) mounts "sd" itself at the start of #[skyline::main]. That runs from the MountRom hook, after SetAllocator, so it is safe. It then reads sd:/bdsp_coop.ini and falls back to rom:/bdsp_coop.ini, which the installer always writes into the mod's romfs folder with identical contents. If the mount fails, the plugin logs the error code and still runs. The Guest log now shows "[bdsp_coop] v0.3.2 loading" and "[bdsp_coop] config loaded from sd:/bdsp_coop.ini" (or rom:).
+- Nothing else in subsdk9 runs fs or socket code before nnMain. In plugin main, the code runs in this order: sd mount → install_hooks (fixed RVAs) → load_config (returns None instead of panicking if neither ini exists) → sockinit → network thread.
+
