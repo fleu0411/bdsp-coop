@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "relay")); sys.path.insert(0, HERE)
 import relay_server  # noqa: E402  (bundled into the exe by PyInstaller)
 import coop_logic as L  # noqa: E402
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 TABS = ["Setup", "Live Co-op", "Soul-Link", "Gift", "Trade"]
 DATA_DIR = os.path.join(os.path.expanduser("~"), "BDSPCoop")
 

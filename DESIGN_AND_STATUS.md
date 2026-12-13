@@ -160,3 +160,23 @@ Not started (planned after v0.3 is boot-tested).
 - cargo skyline build --release: **0 errors, 0 warnings**. libbdsp_coop.nro is 249,856 bytes (NRO0) and is copied to helper/payload/.
 - pytest: **28/28 pass** under xvfb. That covers relay v2 (hello and companion slots, v1 compatibility, state, party and status forwarding, late-companion snapshot, gift send/validate/ack, warp, spoof rejection), trading (atomic handshake with backups, rollback on disconnect, mismatch abort, commit retry, timeout rollback, offer validation), feed logic (catch, shiny, faint, badge, zone), Soul-Link (auto-pair, persistence, faint alert, manual pair and unpair), a real-UDP loopback companion client, and headless GUI tests (gift validation, party rows, summary, plus tabs and widget layout with a live refresh).
 - **Not boot-tested on Ryujinx yet.** In particular these need a real run: party getters on the field thread, Deserialize_FullData on a live party slot (watch for a "bad egg" result, and check the summary screen after a trade), AddItem with the bag UI closed, and SetPositionDirect on the local player (grid and collision re-sync). Trade evolutions do not fire (no evolve-demo trigger), and the Pokédex is not updated for received Pokémon.
+
+
+---
+# v0.3.1 hotfix — boot crash in the Skyline loader (subsdk9)
+
+**Symptom (from Connor's Ryujinx 1.4.0 logs):** BDSP 1.0.0 crashed on every launch while BDSP_Coop was enabled. The guest stack ran nn::init::Start → nnrtld+0x864 → **subsdk9+0x5194** → nn::socket::Initialize → detail::Initialize → InitializeCommon → CreateClientMonitorByHipc, and ended in nn::lmem::AllocateFromExpHeap with a **NULL heap head** (X0 = 0), which is an invalid read at address 0.
+
+**Root cause, confirmed by disassembling the decompressed subsdk9 NSO** (the official skyline-dev/skyline 'beta' release from 2026-04-12, sha256 9959ecb1…7e29280, which matches skyline.zip byte for byte):
+- Module init is \_\_custom_init at 0xC55C, which calls skyline_init and then skyline_main at text **0x7BC**. That code runs inside nnrtld's initializer pass in nn::init::Start, before the SDK runtime and heap are fully set up.
+- At 0x7CC skyline_main calls **skyline_socket_init (0x5164)**: memalign(0x4000, 0x600000), then nn::socket::Initialize(pool, 0x600000, 0x20000, 14) at **0x5190**. The return address of that bl is **0x5194**, exactly the frame in the crash.
+- Upstream's April 2026 commit "Fix unreliable logging happening on latest HOS" moved socket init into skyline_main, so it now happens at load time for every game. 0x7D0 (setup_socket_hooks at 0x5254) then stubs the game's Initialize×2/Finalize, and 0x834 (start_listen_thread at 0x51B4) starts the TCP logger on port 6969.
+- **Our plugin was not the cause.** At the time of the crash, libbdsp_coop.nro had not even been loaded. Skyline loads plugins later, from its nn::fs::MountRom hook.
+
+**Fix:**
+1. helper/payload/subsdk9 is the upstream build with exactly **three instructions changed to NOP**: 0x7CC (skyline_socket_init), 0x7D0 (setup_socket_hooks) and 0x834 (start_listen_thread). The NSO is repacked with LZ4 and the segment SHA-256s are recomputed. tools/patch_subsdk9.py checks the original build's module id and the exact original bytes before patching (the original is kept in tools/orig/). The Skyline logger still writes to the Ryujinx Guest log through svcOutputDebugString. Its TCP send path is guarded by g_loggerInit, which is now never set.
+2. libbdsp_coop.nro (plugin/src/sockinit.rs) now brings up sockets itself in #[skyline::main]. By then the MountRom hook has fired and the SDK heap exists. It calls nn::socket::Initialize(own 6 MB pool, 0x20000, 14), the same values upstream uses. If that succeeds, it stubs the game's nn::socket::Initialize(pool), Initialize(Config) and Finalize, found through nn::ro::LookupSymbol + A64HookFunction, exactly like upstream Skyline does. If the game had already initialised sockets, the call fails and the plugin keeps using the game's sockets. Networking only starts after this step.
+- BDSP's main does import both nn::socket::Initialize overloads, so the game initialises sockets on its own later. That is why the stubs are needed.
+- "KernelSvc ControlCodeMemory() = InvalidEnumValue" in the logs comes from Skyline's libnx JIT/virtmem probe in skyline_init. It is non-fatal: execution carried on past it into A64HookInit and the socket call. Skyline hooks are widely used on Ryujinx (e.g. Smash), but this is still the first real BDSP boot, so check the Guest log for '[bdsp_coop] v0.3.1 loading' and 'nn::socket initialized by plugin'.
+- Tests: 31/31 pass, including new checks that the payload subsdk9 differs from upstream only by those three NOPs, that its hashes are valid, and that the nro is v0.3.1.
+
