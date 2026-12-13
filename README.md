@@ -1,4 +1,4 @@
-# BDSP Co-op (Ryujinx) — v0.3.3
+# BDSP Co-op (Ryujinx) — v0.3.4
 
 See each other walking around Sinnoh in **Pokémon Brilliant Diamond** (exefs build ID F87FC6075104EC4D9642A4AA6BB22216) on Ryujinx. Also: watch both teams live, Soul-Link, send gifts, trade Pokémon and warp to your brother.
 Contains **no game files**: just our Rust Skyline plugin source + build, the open-source Skyline loader (subsdk9), a UDP relay server and the BDSPCoop companion app.

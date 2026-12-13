@@ -50,7 +50,9 @@ pub static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
 pub struct Config { pub server: String, pub room: String, pub name: String, pub render: bool, pub gifts: bool, pub trades: bool, pub warp: bool }
 
 pub fn load_config() -> Option<Config> {
-    let (text, src) = match std::fs::read_to_string("sd:/bdsp_coop.ini") {
+    // v0.3.4: never touch "sd:" unless our mount succeeded (unmounted sd: => game abort).
+    let sd = if crate::sdmount::ok() { std::fs::read_to_string("sd:/bdsp_coop.ini") } else { Err(std::io::Error::from(std::io::ErrorKind::NotFound)) };
+    let (text, src) = match sd {
         Ok(t) => (t, "sd:/bdsp_coop.ini"),
         Err(_) => (std::fs::read_to_string("rom:/bdsp_coop.ini").ok()?, "rom:/bdsp_coop.ini"),
     };

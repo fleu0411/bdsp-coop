@@ -211,3 +211,17 @@ Not started (planned after v0.3 is boot-tested).
 
 **std::thread::spawn:** in this toolchain, std threads go through pthread_create in the game's own libc (nnSdk). That layer's default ideal core can't be verified here because we don't have the nnSdk binary. To rule out a repeat of InvalidCoreId, **the plugin no longer creates any threads**. net.rs is now a non-blocking UDP client that net::pump() drives from the real player's OnUpdate (after coop::tick) on the Unity main thread. The built .nro no longer imports pthread_create or nn::os::CreateThread (a test checks this). Trade-off: network traffic only flows while the field player is updating. During battles or other scenes the client stops pinging for a while, and the relay may time the player out after 10 s. The plugin re-joins on its own (12 s relay-silence rule), and gifts, trades and warps are refused in battle anyway.
 
+
+
+---
+# v0.3.4 hotfix: ResultFsNotMounted when reading sd:/bdsp_coop.ini
+
+**Symptom (Connor's v0.3.3 run):** Skyline fully booted, loaded rom:/skyline/plugins/libbdsp_coop.nro, and the plugin ran main and installed all 6 hooks. It then logged "[bdsp_coop] sd: mount returned 0x320002; using rom:/bdsp_coop.ini", followed by "SetTerminateResult 0x0035f202 = ResultFsNotMounted (2002-6905)" with a stack inside libbdsp_coop.nro.
+(0x320002 decodes as module 2 (fs), description 6400. That is not success; the mount did fail.)
+
+**Cause:** even though the sd: mount failed, net::load_config still tried std::fs::read_to_string("sd:/bdsp_coop.ini") first. On nn::fs, opening a path on a mount point that is not mounted aborts the whole game with ResultFsNotMounted instead of returning an error. My v0.3.2 note assumed that a failed open would just fall back to rom:. That was wrong.
+
+**Fix:** sdmount remembers whether the mount returned 0 (sdmount::ok()). load_config only opens sd:/bdsp_coop.ini when ok() is true. Otherwise it reads only rom:/bdsp_coop.ini, which the installer always writes to <mod>/romfs/bdsp_coop.ini with the same contents.
+**Audit:** the only "sd:" path string in plugin/src is in net.rs load_config, and it is now guarded. Nothing else uses std::fs. The sdmount.rs and lib.rs mentions of "sd:" are log or comment text only.
+**What runs after load_config:** sockinit::init(), which allocates a 6 MB pool (null-checked) and calls nn::socket::Initialize. If that succeeds, it looks up the three nn::socket symbols with nn::ro::LookupSymbol, and a symbol it can't find is skipped. Then net::start binds a non-blocking UDP socket and returns false if the bind fails. None of these steps abort on failure. Not yet exercised on Ryujinx.
+
