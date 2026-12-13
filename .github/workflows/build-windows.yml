@@ -26,7 +26,7 @@ jobs:
       - name: PyInstaller
         run: >
           pyinstaller --noconfirm --clean --onefile --windowed --name BDSPCoop
-          --paths relay --hidden-import relay_server --hidden-import coop_logic --hidden-import coop_data
+          --paths relay --hidden-import relay_server --hidden-import coop_logic --hidden-import coop_data --hidden-import coop_shared
           --add-data "helper/payload;payload" helper/bdsp_coop_setup.py
       - name: Check bundle
         shell: pwsh

@@ -13,6 +13,15 @@ const T_PEER_LEFT: u8 = 5; const T_PING: u8 = 6; const T_FULL: u8 = 7;
 const T_PARTY: u8 = 8; const T_STATUS: u8 = 9; const T_GIFT: u8 = 10; const T_GIFT_ACK: u8 = 11;
 const T_TRADE_REQ: u8 = 12; const T_TRADE_DATA: u8 = 13; const T_TRADE_COMMIT: u8 = 14; const T_TRADE_ACK: u8 = 15;
 const T_WARP: u8 = 16; const T_WARP_ACK: u8 = 17;
+// v0.4 (type 20 = companion JSON, never sent to games)
+const T_BOX_REQ: u8 = 18; const T_BOX_DATA: u8 = 19; const T_BOX_REMOVE: u8 = 21; const T_BOX_ADD: u8 = 22; const T_BOX_ACK: u8 = 23;
+const T_DEX: u8 = 24; const T_DEX_SYNC: u8 = 25; const T_EMOTE: u8 = 26;
+pub const DEX_N: usize = crate::game::DEX_MAX;
+use std::sync::atomic::{AtomicBool, Ordering};
+pub static FEAT_BOX: AtomicBool = AtomicBool::new(false);
+pub static FEAT_DEX: AtomicBool = AtomicBool::new(false);
+pub static FEAT_AURA: AtomicBool = AtomicBool::new(false);
+pub static FEAT_EMOTES: AtomicBool = AtomicBool::new(false);
 const FULL: usize = crate::game::FULL_SIZE;
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -29,25 +38,33 @@ pub enum Cmd {
     TradeReq { id: u32, idx: u8, expect_pid: u32 },
     TradeCommit { id: u32, idx: u8, expect_pid: u32, data: Box<[u8; FULL]> },
     Warp { id: u32, zone: u16, pos: [f32; 3] },
+    BoxReq { id: u32, idx: u8, expect_pid: u32 },
+    BoxRemove { id: u32, idx: u8, pid: u32 },
+    BoxAdd { id: u32, pid: u32, data: Box<[u8; FULL]> },
 }
 pub enum Reply {
     GiftAck { id: u32, status: u8, kind: u8, item: u16, amount: u32 },
     TradeData { id: u32, idx: u8, status: u8, species: u16, pid: u32, data: Box<[u8; FULL]> },
     TradeAck { id: u32, idx: u8, status: u8, new_pid: u32 },
     WarpAck { id: u32, status: u8 },
+    BoxData { id: u32, idx: u8, status: u8, species: u16, pid: u32, data: Box<[u8; FULL]> },
+    BoxAck { id: u32, op: u8, status: u8, pid: u32 },
 }
 
 pub struct Shared {
     pub local: Option<PlayerState>, pub remotes: HashMap<u8, (PlayerState, Instant)>, pub my_slot: u8,
     pub status: Option<Status>, pub party: Option<([PartyEntry; 6], u8, u8)>,
     pub cmds: Vec<Cmd>, pub replies: Vec<Reply>,
+    /// v0.4: local dex snapshot to send, union from the relay to apply, emote hops per slot.
+    pub dex_out: Option<Box<[u8; DEX_N]>>, pub dex_in: Option<Box<[u8; DEX_N]>>, pub hops: Vec<u8>,
 }
 impl Shared {
-    pub fn new() -> Shared { Shared { local: None, remotes: HashMap::new(), my_slot: 0xFF, status: None, party: None, cmds: Vec::new(), replies: Vec::new() } }
+    pub fn new() -> Shared { Shared { local: None, remotes: HashMap::new(), my_slot: 0xFF, status: None, party: None, cmds: Vec::new(), replies: Vec::new(), dex_out: None, dex_in: None, hops: Vec::new() } }
 }
 pub static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
 
-pub struct Config { pub server: String, pub room: String, pub name: String, pub render: bool, pub gifts: bool, pub trades: bool, pub warp: bool }
+pub struct Config { pub server: String, pub room: String, pub name: String, pub render: bool, pub gifts: bool, pub trades: bool, pub warp: bool,
+                   pub shared_box: bool, pub shared_dex: bool, pub aura: bool, pub emotes: bool }
 
 pub fn load_config() -> Option<Config> {
     // v0.3.4: never touch "sd:" unless our mount succeeded (unmounted sd: => game abort).
@@ -69,6 +86,7 @@ pub fn load_config() -> Option<Config> {
         room: map.get("room").cloned().unwrap_or_else(|| "CONN-01".into()).to_uppercase(),
         name: map.get("name").cloned().unwrap_or_else(|| "Trainer".into()),
         render: on("render"), gifts: on("gifts"), trades: on("trades"), warp: on("warp"),
+        shared_box: on("shared_box"), shared_dex: on("shared_dex"), aura: on("aura"), emotes: on("emotes"),
     })
 }
 
@@ -101,6 +119,15 @@ fn encode_reply(r: &Reply, slot: u8, room: &str) -> Vec<u8> {
             let mut p = header(T_WARP_ACK, slot, room);
             p.extend_from_slice(&id.to_le_bytes()); p.push(*status); p.extend_from_slice(&[0, 0, 0]); p
         }
+        Reply::BoxData { id, idx, status, species, pid, data } => {
+            let mut p = header(T_BOX_DATA, slot, room);
+            p.extend_from_slice(&id.to_le_bytes()); p.push(*idx); p.push(*status); p.extend_from_slice(&species.to_le_bytes());
+            p.extend_from_slice(&pid.to_le_bytes()); p.extend_from_slice(&data[..]); p
+        }
+        Reply::BoxAck { id, op, status, pid } => {
+            let mut p = header(T_BOX_ACK, slot, room);
+            p.extend_from_slice(&id.to_le_bytes()); p.push(*op); p.push(*status); p.extend_from_slice(&[0, 0]); p.extend_from_slice(&pid.to_le_bytes()); p
+        }
     }
 }
 
@@ -113,6 +140,7 @@ pub struct Client {
     sock: UdpSocket, cfg: Config, avatar: u8, sex: u8, slot: u8, seq: u32,
     last_hello: Instant, last_send: Instant, last_ping: Instant, last_rx: Instant,
     last_party: Option<([PartyEntry; 6], u8, u8)>, last_status: Option<Status>, last_info: Instant, buf: [u8; 1024],
+    seqs: HashMap<u8, (u32, Instant)>,
 }
 static mut CLIENT: Option<Client> = None;
 
@@ -121,9 +149,12 @@ pub fn start(cfg: Config, avatar: u8, sex: u8) -> bool {
     if let Err(e) = sock.connect(&cfg.server) { println!("[bdsp_coop] bad server {}: {:?}", cfg.server, e); return false; }
     if let Err(e) = sock.set_nonblocking(true) { println!("[bdsp_coop] set_nonblocking failed: {:?}", e); return false; }
     println!("[bdsp_coop] connecting to {} room {} (main-thread pump, no extra threads)", cfg.server, cfg.room);
+    FEAT_BOX.store(cfg.shared_box, Ordering::Relaxed); FEAT_DEX.store(cfg.shared_dex, Ordering::Relaxed);
+    FEAT_AURA.store(cfg.aura, Ordering::Relaxed); FEAT_EMOTES.store(cfg.emotes, Ordering::Relaxed);
+    println!("[bdsp_coop] v0.4 features: shared_box={} shared_dex={} aura={} emotes={}", cfg.shared_box, cfg.shared_dex, cfg.aura, cfg.emotes);
     let now = Instant::now();
     unsafe { *core::ptr::addr_of_mut!(CLIENT) = Some(Client { sock, cfg, avatar, sex, slot: 0xFF, seq: 0, last_hello: now - Duration::from_secs(5),
-        last_send: now, last_ping: now, last_rx: now, last_party: None, last_status: None, last_info: now - Duration::from_secs(5), buf: [0u8; 1024] }); }
+        last_send: now, last_ping: now, last_rx: now, last_party: None, last_status: None, last_info: now - Duration::from_secs(5), buf: [0u8; 1024], seqs: HashMap::new() }); }
     true
 }
 
@@ -138,6 +169,7 @@ impl Client {
         let (mut slot, mut seq, mut last_hello, mut last_send, mut last_ping, mut last_rx) = (self.slot, self.seq, self.last_hello, self.last_send, self.last_ping, self.last_rx);
         let (mut last_party, mut last_status, mut last_info) = (self.last_party, self.last_status, self.last_info);
         let buf = &mut self.buf;
+        let seqs = &mut self.seqs;
         {
         let now = Instant::now();
         if slot != 0xFF && now - last_rx > Duration::from_secs(12) { println!("[bdsp_coop] relay timeout, rejoining"); slot = 0xFF; }
@@ -148,10 +180,11 @@ impl Client {
             let _ = sock.send(&p); last_hello = now;
         }
         if slot != 0xFF && now - last_send > Duration::from_millis(50) {
-            let (st, party, status, replies) = match SHARED.lock() {
-                Ok(mut g) => match g.as_mut() { Some(s) => (s.local, s.party, s.status, std::mem::take(&mut s.replies)), None => (None, None, None, Vec::new()) },
-                Err(_) => (None, None, None, Vec::new()),
+            let (st, party, status, replies, dex) = match SHARED.lock() {
+                Ok(mut g) => match g.as_mut() { Some(s) => (s.local, s.party, s.status, std::mem::take(&mut s.replies), s.dex_out.take()), None => (None, None, None, Vec::new(), None) },
+                Err(_) => (None, None, None, Vec::new(), None),
             };
+            if let Some(d) = dex { let mut p = header(T_DEX, slot, &cfg.room); p.extend_from_slice(&d[..]); let _ = sock.send(&p); }
             if let Some(st) = st {
                 let mut p = header(T_STATE, slot, &cfg.room);
                 p.extend_from_slice(&seq.to_le_bytes()); p.extend_from_slice(&st.zone.to_le_bytes());
@@ -195,7 +228,9 @@ impl Client {
                     T_FULL => println!("[bdsp_coop] room {} is full", cfg.room),
                     T_STATE if body.len() >= 24 && from != slot => {
                         let st = PlayerState { zone: u16at(body, 4), anim: body[6], flags: body[7], pos: [f32at(body, 8), f32at(body, 12), f32at(body, 16)], yaw: f32at(body, 20) };
-                        let ok = st.pos.iter().all(|v| v.is_finite() && v.abs() < 100000.0) && st.yaw.is_finite();
+                        let fresh = state_is_newer(seqs.get(&from).copied(), u32at(body, 0), now);
+                        if fresh { seqs.insert(from, (u32at(body, 0), now)); }
+                        let ok = fresh && st.pos.iter().all(|v| v.is_finite() && v.abs() < 100000.0) && st.yaw.is_finite();
                         if ok { if let Ok(mut g) = SHARED.lock() { if let Some(s) = g.as_mut() {
                             if !s.remotes.contains_key(&from) { println!("[bdsp_coop] peer slot {} online", from); }
                             s.remotes.insert(from, (st, now));
@@ -216,6 +251,20 @@ impl Client {
                         let pos = [f32at(body, 8), f32at(body, 12), f32at(body, 16)];
                         if pos.iter().all(|v| v.is_finite() && v.abs() < 100000.0) { push_cmd(Cmd::Warp { id: u32at(body, 0), zone: u16at(body, 4), pos }); }
                     }
+                    // v0.4
+                    T_BOX_REQ if body.len() >= 12 && from == 0xFE && cfg.shared_box => push_cmd(Cmd::BoxReq { id: u32at(body, 0), idx: body[4], expect_pid: u32at(body, 8) }),
+                    T_BOX_REMOVE if body.len() >= 12 && from == 0xFE && cfg.shared_box => push_cmd(Cmd::BoxRemove { id: u32at(body, 0), idx: body[4], pid: u32at(body, 8) }),
+                    T_BOX_ADD if body.len() >= 12 + FULL && from == 0xFE && cfg.shared_box => {
+                        let mut d = Box::new([0u8; FULL]); d.copy_from_slice(&body[12..12 + FULL]);
+                        push_cmd(Cmd::BoxAdd { id: u32at(body, 0), pid: u32at(body, 8), data: d });
+                    }
+                    T_DEX_SYNC if body.len() >= DEX_N && from == 0xFE && cfg.shared_dex => {
+                        let mut d = Box::new([0u8; DEX_N]); d.copy_from_slice(&body[..DEX_N]);
+                        if let Ok(mut g) = SHARED.lock() { if let Some(s) = g.as_mut() { s.dex_in = Some(d); } }
+                    }
+                    T_EMOTE if body.len() >= 2 && from == 0xFE && cfg.emotes => {
+                        if let Ok(mut g) = SHARED.lock() { if let Some(s) = g.as_mut() { if s.hops.len() < 8 { s.hops.push(body[0]); } } }
+                    }
                     _ => {}
                 }
             }
@@ -224,5 +273,14 @@ impl Client {
         }
         self.slot = slot; self.seq = seq; self.last_hello = last_hello; self.last_send = last_send; self.last_ping = last_ping; self.last_rx = last_rx;
         self.last_party = last_party; self.last_status = last_status; self.last_info = last_info;
+    }
+}
+
+/// Drop late/reordered UDP STATE packets (they made avatars twitch backwards). A peer that restarted
+/// (seq reset) or went quiet for 2 s is accepted again immediately.
+pub fn state_is_newer(prev: Option<(u32, Instant)>, seq: u32, now: Instant) -> bool {
+    match prev {
+        None => true,
+        Some((p, t)) => now.duration_since(t) > Duration::from_secs(2) || seq < 64 || (seq.wrapping_sub(p) as i32) > 0,
     }
 }

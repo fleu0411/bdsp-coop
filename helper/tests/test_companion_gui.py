@@ -29,6 +29,20 @@ class CompanionLogic(unittest.TestCase):
     def test_ini_has_feature_switches(self):
         t = S.ini_text("1.2.3.4", 27015, "CONN-01", "Connor")
         for k in ("render=1", "gifts=1", "trades=1", "warp=1"): self.assertIn(k, t)
+        for k in ("shared_box=1", "shared_dex=1", "aura=1", "emotes=1"): self.assertIn(k, t)
+        self.assertIn("aura=0", S.ini_text("1.2.3.4", 27015, "CONN-01", "Connor", {"aura": False}))
+
+    def test_v04_dashboard_helpers(self):
+        d = L.Dashboard(os.path.join(tempfile.mkdtemp(), "s.json"))
+        slots = [None] * 30; slots[2] = {"species": 25, "level": 12, "shiny": True, "depositor": "Bro", "pid": 7}
+        d.process(R.JSON, R.RELAY_SLOT, json.dumps({"op": "box_state", "slots": slots, "locked": [5], "note": ""}).encode())
+        rows = S.box_rows(d); self.assertEqual(len(rows), 30)
+        self.assertIn("* Pikachu", rows[2][0]); self.assertIn("by Bro", rows[2][0]); self.assertTrue(rows[2][1]); self.assertTrue(rows[5][2])
+        d.process(R.STATE, 0, R.STATE_B.pack(1, 0, 0, 0, 0.0, 0.0, 0.0, 0.0)); d.process(R.STATE, 1, R.STATE_B.pack(1, 0, 0, 0, 3.0, 0.0, 4.0, 0.0))
+        self.assertIn("ACTIVE - 5.0m", S.aura_text(d, 0, 1))
+        d.process(R.STATE, 1, R.STATE_B.pack(1, 5, 0, 0, 3.0, 0.0, 4.0, 0.0)); self.assertIn("Different", S.aura_text(d, 0, 1))
+        d.process(R.JSON, R.RELAY_SLOT, json.dumps({"op": "dex_state", "enabled": True, "seen": 40, "caught": 12, "recent": []}).encode())
+        self.assertIn("Seen 40/493", S.dex_text(d)); self.assertIn("Caught 12/493", S.dex_text(d))
 
 
 @unittest.skipUnless(os.environ.get("DISPLAY") or sys.platform == "win32", "needs a display (run under xvfb-run)")
@@ -47,6 +61,13 @@ class GuiLayout(unittest.TestCase):
             self.assertIn("Turtwig", app.trade_lists[1].get(0)); self.assertIn("Turtwig", app.panels[1][1][0][0].cget("text"))
             app.mode.set("join"); app.on_mode(); app.mode.set("host"); app.on_mode()
             self.assertEqual(app.vars["ip"].get(), "127.0.0.1")
+            # v0.4 widgets
+            self.assertEqual(len(app.box_cells), 30); self.assertEqual(set(app.feat), {"shared_box", "shared_dex", "aura", "emotes"})
+            app.dash.process(R.STATE, 0, R.STATE_B.pack(1, 0, 0, 0, 0.0, 0.0, 0.0, 0.0)); app.dash.process(R.STATE, 1, R.STATE_B.pack(1, 0, 0, 0, 2.0, 0.0, 0.0, 0.0))
+            app.dash.process(R.JSON, R.RELAY_SLOT, json.dumps({"op": "emote", "from": 1, "from_name": "Bro", "emote": "gg", "icon": "x", "label": "GG"}).encode())
+            app.refresh()
+            self.assertIn("ACTIVE", app.aura_lbl.cget("text")); self.assertIn("GG", app.banner_lbl.cget("text"))
+            self.assertEqual(str(app.map_warp.cget("state")), "normal"); self.assertTrue(app.map_cv.find_withtag("marker"))
         finally:
             app.quit()
 

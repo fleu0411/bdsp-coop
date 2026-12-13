@@ -1,4 +1,4 @@
-# BDSP Co-op (Ryujinx) — v0.3.4
+# BDSP Co-op (Ryujinx) — v0.4.0
 
 See each other walking around Sinnoh in **Pokémon Brilliant Diamond** (exefs build ID F87FC6075104EC4D9642A4AA6BB22216) on Ryujinx. Also: watch both teams live, Soul-Link, send gifts, trade Pokémon and warp to your brother.
 Contains **no game files**: just our Rust Skyline plugin source + build, the open-source Skyline loader (subsdk9), a UDP relay server and the BDSPCoop companion app.
@@ -35,3 +35,24 @@ Turn features off in %APPDATA%\Ryujinx\sdcard\bdsp_coop.ini: render=0 / gifts=0 
 - DESIGN_AND_STATUS.md: reverse-engineering notes, RVAs and packet layout
 
 Skyline loader: https://github.com/skyline-dev/skyline (MIT). skyline-rs: https://github.com/ultimate-research/skyline-rs (MIT).
+
+
+## v0.4.0 — Shared Box, Shared Pokédex, Proximity Aura, Sinnoh Map, Emotes (+ teleport-flicker fix)
+
+**Fixed: avatars teleporting rapidly between two places.** BDSP's own BaseEntity::OnEarlyUpdate / OnPostLateUpdate
+also run on the brother's clone and add (worldPosition − savedPosition) to the transform every frame. v0.3 set the
+position twice, so the clone flipped between two mirrored spots. v0.4 also writes savedPosition/savedYawAngle, so the
+avatar stays exactly where your brother is.
+
+New tabs in BDSPCoop.exe: **Sinnoh Map** and **Shared Box**. On Live Co-op you'll find the emote bar, the Proximity Aura
+badge and the Shared Pokédex progress bar. Each feature has an ini switch (default on) and a checkbox on the Setup tab:
+shared_box, shared_dex, aura and emotes.
+
+| Feature | In-game (plugin) | Dashboard |
+|---|---|---|
+| Shared PC Box (30 slots, host ~/BDSPCoop/shared_box.json, .pb8 backups in shared_box_backups/) | Deposit: PokeParty::RemoveMember. Withdraw: deserializes into the preallocated m_member[count], then count+1 (same as AddMember). Blocked in battle, at 6 Pokémon, for your last usable Pokémon, and for the walking partner | 6×5 grid, Deposit from Party / Withdraw to Party |
+| Shared Pokédex | Seen/caught union is applied with ZukanWork::SetPoke, which only ever upgrades | Toggle, Seen/Caught bar, synced-entry feed |
+| Proximity Aura (same area, ≤7 m) | +1 HP every 3 s to hurt Pokémon that are alive (never a fainted one, never above max). Out of battle only | "Proximity Aura ACTIVE — X.Xm apart" |
+| Live Sinnoh Map | – | Both markers, area, x/z, distance, aura ring, emote badge, Warp to brother |
+| Emotes 👋❤️✨✋💊🔄🎉 | Brother's avatar does a 250 ms hop on your screen | Banner, feed entry, badge on the map |
+

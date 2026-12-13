@@ -1,5 +1,5 @@
-r"""BDSP Co-op companion (v0.3) - setup + live co-op dashboard for Ryujinx.
-Tabs: Setup | Live Co-op | Soul-Link | Gift | Trade.
+r"""BDSP Co-op companion (v0.4) - setup + live co-op dashboard for Ryujinx.
+Tabs: Setup | Live Co-op | Sinnoh Map | Shared Box | Soul-Link | Gift | Trade.
 HOST (Connor):  Start Host Server -> Install to Ryujinx (uses 127.0.0.1 automatically).
 JOIN (brother): type the host's LAN IP + same room code -> Install to Ryujinx.
 Installs into %APPDATA%\Ryujinx\mods\contents\0100000011d90000\BDSP_Coop\
@@ -13,9 +13,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "relay")); sys.path.insert(0, HERE)
 import relay_server  # noqa: E402  (bundled into the exe by PyInstaller)
 import coop_logic as L  # noqa: E402
+import coop_shared as CS  # noqa: E402
 
-VERSION = "0.3.4"
-TABS = ["Setup", "Live Co-op", "Soul-Link", "Gift", "Trade"]
+VERSION = "0.4.0"
+TABS = ["Setup", "Live Co-op", "Sinnoh Map", "Shared Box", "Soul-Link", "Gift", "Trade"]
+FEATURES = [("shared_box", "Shared PC Box"), ("shared_dex", "Shared Pokedex"), ("aura", "Proximity Aura (slow heal near brother)"), ("emotes", "Emotes")]
 DATA_DIR = os.path.join(os.path.expanduser("~"), "BDSPCoop")
 
 TID = "0100000011d90000"
@@ -42,8 +44,9 @@ def ryujinx_dir():
     return os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "Ryujinx")
 
 
-def ini_text(ip, port, room, name):
-    return f"[coop]\nserver_ip={ip}\nserver_port={port}\nroom={room}\nname={name}\nrender=1\ngifts=1\ntrades=1\nwarp=1\n"
+def ini_text(ip, port, room, name, features=None):
+    feats = "".join(f"{k}={0 if features and features.get(k) is False else 1}\n" for k, _ in FEATURES)
+    return f"[coop]\nserver_ip={ip}\nserver_port={port}\nroom={room}\nname={name}\nrender=1\ngifts=1\ntrades=1\nwarp=1\n" + feats
 
 
 def validate(ip, port, room, name):
@@ -55,7 +58,7 @@ def validate(ip, port, room, name):
     return None
 
 
-def install(ip, port, room, name, root=None):
+def install(ip, port, room, name, root=None, features=None):
     root = root or ryujinx_dir()
     mod = os.path.join(root, "mods", "contents", TID, MOD_NAME)
     files = [("subsdk9", ("exefs", "subsdk9")), ("libbdsp_coop.nro", ("romfs", "skyline", "plugins", "libbdsp_coop.nro"))]
@@ -63,7 +66,7 @@ def install(ip, port, room, name, root=None):
         src = os.path.join(PAYLOAD, src_name)
         if not os.path.exists(src): raise FileNotFoundError(f"missing payload file {src_name}")
         dst = os.path.join(mod, *rel); os.makedirs(os.path.dirname(dst), exist_ok=True); shutil.copy2(src, dst)
-    text = ini_text(ip, port, room.upper(), name[:16])
+    text = ini_text(ip, port, room.upper(), name[:16], features)
     for p in (os.path.join(mod, "romfs", "bdsp_coop.ini"), os.path.join(root, "sdcard", "bdsp_coop.ini")):
         os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, "w", newline="\n") as f: f.write(text)
@@ -103,6 +106,35 @@ def player_summary(dash, slot):
     return f"{dash.live.name(slot)}  |  {st['badges']} badges  |  P{st['money']:,}  |  {L.zone_name(st['zone'])}"
 
 
+def box_rows(dash):
+    """30 Shared Box cells: (text, shiny, locked)."""
+    out = []
+    locked = set(dash.box.get("locked", []))
+    for i, e in enumerate(dash.box.get("slots", [None] * CS.BOX_SLOTS)[:CS.BOX_SLOTS]):
+        if not e: out.append((f"{i + 1}\n-", False, i in locked)); continue
+        out.append((f"{i + 1}  {'* ' if e.get('shiny') else ''}{L.species_name(e.get('species', 0))}\nLv{e.get('level', '?')}  by {e.get('depositor', '?')}", bool(e.get("shiny")), i in locked or bool(e.get("pending"))))
+    return out
+
+
+def aura_text(dash, a, b):
+    if a is None or b is None: return ""
+    active, d = dash.aura(a, b)
+    if active: return f"Proximity Aura ACTIVE - {d:.1f}m apart (slow heal for non-fainted Pokemon)"
+    return f"Same area - {d:.1f}m apart (aura at {CS.AURA_RANGE:.0f}m)" if d is not None else "Different areas - aura off"
+
+
+def dex_text(dash):
+    d = dash.dex
+    return f"Shared Pokedex {'ON' if d.get('enabled', True) else 'OFF'}: Seen {d.get('seen', 0)}/{CS.DEX_N}   Caught {d.get('caught', 0)}/{CS.DEX_N}"
+
+
+MAP_W, MAP_H = 700, 490
+
+
+def map_xy(x, y):
+    return x * MAP_W / 1000.0, y * MAP_H / 700.0
+
+
 class App:
     def __init__(self):
         import tkinter as tk
@@ -110,7 +142,7 @@ class App:
         self.tk, self.ttk = tk, ttk
         self.server = None; self.client = None
         self.dash = L.Dashboard(os.path.join(DATA_DIR, "soul_link.json"))
-        w = self.w = tk.Tk(); w.title(f"BDSP Co-op {VERSION}"); w.configure(bg=BG); w.geometry("760x640")
+        w = self.w = tk.Tk(); w.title(f"BDSP Co-op {VERSION}"); w.configure(bg=BG); w.geometry("820x760")
         st = ttk.Style(w); st.theme_use("clam")
         st.configure("TNotebook", background=BG, borderwidth=0); st.configure("TNotebook.Tab", background=CARD, foreground=FG, padding=(12, 5))
         st.map("TNotebook.Tab", background=[("selected", RED)], foreground=[("selected", "white")])
@@ -121,6 +153,7 @@ class App:
             fr = tk.Frame(nb, bg=BG); nb.add(fr, text=name); self.tabs[name] = fr
         self.build_setup(self.tabs["Setup"]); self.build_live(self.tabs["Live Co-op"]); self.build_soul(self.tabs["Soul-Link"])
         self.build_gift(self.tabs["Gift"]); self.build_trade(self.tabs["Trade"])
+        self.build_map(self.tabs["Sinnoh Map"]); self.build_box(self.tabs["Shared Box"])
         self.on_mode(); w.protocol("WM_DELETE_WINDOW", self.quit); self.tick()
 
     # ---------------- Setup (unchanged 1-click flow) ----------------
@@ -142,6 +175,11 @@ class App:
             if key == "ip": self.ip_entry = e
         self.lan = lan_ip()
         tk.Label(card, text=f"Your LAN IP: {self.lan}   (read this to your brother)", bg=CARD, fg=OK, font=fb).grid(row=5, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        frow = tk.Frame(card, bg=CARD); frow.grid(row=6, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        self.feat = {}
+        for k, txt in FEATURES:
+            v = tk.BooleanVar(value=True); self.feat[k] = v
+            tk.Checkbutton(frow, text=txt, variable=v, bg=CARD, fg=FG, selectcolor=BG, activebackground=CARD, activeforeground=FG).pack(side="left", padx=(0, 8))
         host = tk.Frame(w, bg=CARD, padx=14, pady=10); host.pack(fill="x", padx=12, pady=6); self.host_frame = host
         self.host_btn = tk.Button(host, text="Start Host Server", command=self.toggle_server, bg="#3a3c42", fg=FG, activebackground="#4a4c52", relief="flat", font=fb, padx=12, pady=4)
         self.host_btn.pack(anchor="w")
@@ -159,6 +197,18 @@ class App:
         self.conn_btn.pack(side="left")
         self.warp_btn = tk.Button(top, text="Warp to brother (same area)", command=self.do_warp, bg="#3a3c42", fg=FG, relief="flat", padx=10); self.warp_btn.pack(side="left", padx=8)
         self.conn_lbl = tk.Label(top, text="Not connected (uses the Setup tab's IP / port / room / name)", bg=BG, fg=MUTED); self.conn_lbl.pack(side="left")
+        self.aura_lbl = tk.Label(w, text="", bg=BG, fg=OK, font=("Segoe UI", 10, "bold"), anchor="w"); self.aura_lbl.pack(fill="x", padx=12)
+        self.banner_lbl = tk.Label(w, text="", bg=BG, fg="#ffd84a", font=("Segoe UI", 12, "bold"), anchor="w"); self.banner_lbl.pack(fill="x", padx=12)
+        erow = tk.Frame(w, bg=BG); erow.pack(fill="x", padx=10, pady=2)
+        for key in CS.EMOTE_ORDER:
+            code, icon, label = CS.EMOTES[key]
+            tk.Button(erow, text=f"{icon} {label}", command=lambda k=key: self.send({"op": "emote", "emote": k}), bg="#3a3c42", fg=FG, relief="flat", padx=6).pack(side="left", padx=2)
+        drow = tk.Frame(w, bg=BG); drow.pack(fill="x", padx=10, pady=2)
+        self.dex_on = tk.BooleanVar(value=True)
+        tk.Checkbutton(drow, text="Shared Pokedex", variable=self.dex_on, command=lambda: self.send({"op": "dex_toggle", "on": self.dex_on.get()}),
+                       bg=BG, fg=FG, selectcolor=CARD, activebackground=BG, activeforeground=FG).pack(side="left")
+        self.dex_cv = tk.Canvas(drow, width=200, height=12, bg="#444", highlightthickness=0); self.dex_cv.pack(side="left", padx=6)
+        self.dex_lbl = tk.Label(drow, text="", bg=BG, fg=MUTED); self.dex_lbl.pack(side="left")
         cols = tk.Frame(w, bg=BG); cols.pack(fill="x", padx=10)
         self.panels = []
         for i in range(2):
@@ -221,6 +271,74 @@ class App:
         tk.Button(row, text="Cancel", command=lambda: self.send({"op": "trade_cancel"}), relief="flat", padx=10).pack(side="left")
         self.trade_lbl = tk.Label(w, text="Pick a Pokemon in your party -> Lock Offer. When both offers show, both click Confirm Trade.", bg=BG, fg=MUTED, wraplength=700, justify="left")
         self.trade_lbl.pack(anchor="w", padx=12, pady=8)
+
+    # ---------------- Sinnoh Map ----------------
+    def build_map(self, w):
+        tk = self.tk
+        top = tk.Frame(w, bg=BG); top.pack(fill="x", padx=10, pady=4)
+        self.map_warp = tk.Button(top, text="Warp to brother", command=self.do_warp, bg=RED, fg="white", relief="flat", padx=10, state="disabled"); self.map_warp.pack(side="left")
+        self.map_lbl = tk.Label(top, text="", bg=BG, fg=FG, anchor="w", justify="left"); self.map_lbl.pack(side="left", padx=8)
+        cv = self.map_cv = tk.Canvas(w, width=MAP_W, height=MAP_H, bg="#20425e", highlightthickness=0); cv.pack(padx=10, pady=4)
+        cv.create_polygon(*[c for p in ((60, 60), (640, 30), (680, 300), (600, 470), (120, 460), (40, 300)) for c in p], fill="#3d6b3a", outline="#2a4a28", smooth=True)
+        cv.create_line(*map_xy(560, 120), *map_xy(600, 480), fill="#8a7a66", width=12, capstyle="round")  # Mt. Coronet ridge
+        cv.create_text(*map_xy(625, 300), text="Mt. Coronet", fill="#e8dcc8", font=("Segoe UI", 8))
+        for code, (x, y, name) in CS.MAP_POINTS.items():
+            if code.startswith(("UG", "UNION", "D")): continue
+            px, py = map_xy(x, y)
+            if code[0] in "CT": cv.create_rectangle(px - 5, py - 5, px + 5, py + 5, fill="#f2f2f4", outline=""); cv.create_text(px, py + 11, text=name, fill="#f2f2f4", font=("Segoe UI", 7))
+            elif code[0] == "L": cv.create_oval(px - 7, py - 5, px + 7, py + 5, fill="#5aa0d8", outline=""); cv.create_text(px, py + 11, text=name, fill="#cfe6ff", font=("Segoe UI", 7))
+            else: cv.create_oval(px - 2, py - 2, px + 2, py + 2, fill="#c8b98a", outline="")
+
+    def draw_map(self):
+        cv = self.map_cv; cv.delete("marker")
+        me, b = self.my_slot(), self.brother_slot()
+        lines = []
+        for slot, color in ((me, "#4aa3ff"), (b, RED)):
+            if slot is None: continue
+            mk = self.dash.map_marker(slot)
+            if not mk: continue
+            px, py = map_xy(mk["x"], mk["y"])
+            if slot == b: px, py = px + 8, py  # keep both visible in the same town
+            cv.create_oval(px - 7, py - 7, px + 7, py + 7, fill=color, outline="white", width=2, tags="marker")
+            cv.create_text(px, py - 14, text=mk["name"], fill="white", font=("Segoe UI", 8, "bold"), tags="marker")
+            if mk["emote"]: cv.create_text(px, py - 28, text=mk["emote"], font=("Segoe UI Emoji", 14), tags="marker")
+            lines.append(f"{mk['name']}: {mk['area']}  (x {mk['pos'][0]:.0f}, z {mk['pos'][2]:.0f})")
+        active, d = self.dash.aura(me, b) if me is not None and b is not None else (False, None)
+        if active:
+            mk = self.dash.map_marker(me)
+            if mk:
+                px, py = map_xy(mk["x"], mk["y"]); cv.create_oval(px - 18, py - 18, px + 26, py + 18, outline=OK, width=2, dash=(4, 2), tags="marker")
+        if d is not None: lines.append(f"Same area - {d:.1f}m apart")
+        self.map_lbl.configure(text="\n".join(lines) or "Waiting for positions (connect the dashboard on Live Co-op)")
+        self.map_warp.configure(state="normal" if d is not None else "disabled")
+
+    # ---------------- Shared Box ----------------
+    def build_box(self, w):
+        tk = self.tk
+        row = tk.Frame(w, bg=BG); row.pack(fill="x", padx=10, pady=6)
+        tk.Label(row, text="Party slot", bg=BG, fg=FG).pack(side="left")
+        self.box_party = tk.Spinbox(row, from_=1, to=6, width=3); self.box_party.pack(side="left", padx=4)
+        tk.Button(row, text="Deposit from Party", command=self.box_deposit, bg=RED, fg="white", relief="flat", padx=10).pack(side="left", padx=6)
+        tk.Button(row, text="Withdraw to Party", command=self.box_withdraw, bg="#3a3c42", fg=FG, relief="flat", padx=10).pack(side="left")
+        grid = tk.Frame(w, bg=BG); grid.pack(padx=10, pady=4)
+        self.box_cells = []; self.box_sel = None
+        for i in range(CS.BOX_SLOTS):
+            b = tk.Button(grid, text=f"{i + 1}", width=16, height=3, bg=CARD, fg=FG, relief="flat", font=("Segoe UI", 8), command=lambda i=i: self.box_pick(i))
+            b.grid(row=i // 6, column=i % 6, padx=2, pady=2); self.box_cells.append(b)
+        self.box_lbl = tk.Label(w, text="Shared Box lives on the host PC (~/BDSPCoop/shared_box.json, .pb8 backups before every move).", bg=BG, fg=MUTED, wraplength=700, justify="left")
+        self.box_lbl.pack(anchor="w", padx=12)
+
+    def box_pick(self, i):
+        self.box_sel = i
+
+    def box_deposit(self):
+        msg = {"op": "box_deposit", "idx": int(self.box_party.get()) - 1}
+        if self.box_sel is not None and not self.dash.box["slots"][self.box_sel]: msg["box_slot"] = self.box_sel
+        self.send(msg)
+
+    def box_withdraw(self):
+        if self.box_sel is None: self.box_lbl.configure(text="Click a Pokemon in the grid first", fg=ERR); return
+        self.send({"op": "box_withdraw", "box_slot": self.box_sel})
 
     # ---------------- actions ----------------
     def my_slot(self):
@@ -318,6 +436,16 @@ class App:
             sel = lb.curselection(); lb.delete(0, "end")
             for text, *_ in party_rows(self.dash, s) if s is not None else []: lb.insert("end", text)
             if sel: lb.selection_set(sel[0])
+        a_txt = aura_text(self.dash, me, b); self.aura_lbl.configure(text=a_txt, fg=OK if "ACTIVE" in a_txt else MUTED)
+        bn = self.dash.banner; self.banner_lbl.configure(text=bn["text"] if bn and time.time() < bn["until"] else "")
+        d = self.dash.dex; self.dex_lbl.configure(text=dex_text(self.dash))
+        self.dex_cv.delete("all")
+        self.dex_cv.create_rectangle(0, 0, int(200 * d.get("seen", 0) / CS.DEX_N), 12, fill="#5aa0d8", width=0)
+        self.dex_cv.create_rectangle(0, 3, int(200 * d.get("caught", 0) / CS.DEX_N), 9, fill=RED, width=0)
+        for cell, (text, shiny, locked), i in zip(self.box_cells, box_rows(self.dash), range(CS.BOX_SLOTS)):
+            cell.configure(text=text, fg=("#ffd84a" if shiny else FG), bg=(RED_DK if i == self.box_sel else "#555" if locked else CARD))
+        if self.dash.box.get("note"): self.box_lbl.configure(text=self.dash.box["note"], fg=FG)
+        self.draw_map()
         t = self.dash.trade; offers = t.get("offers", {})
         desc = []
         for s, idx in offers.items():
@@ -342,7 +470,7 @@ class App:
         err = validate(v["ip"], v["port"], v["room"], v["name"])
         if err: self.msg.configure(text=err, fg=ERR); return
         try:
-            mod = install(v["ip"], v["port"], v["room"], v["name"])
+            mod = install(v["ip"], v["port"], v["room"], v["name"], features={k: x.get() for k, x in self.feat.items()})
         except Exception as e:  # noqa: BLE001 - show any failure to the user
             self.msg.configure(text=f"Install failed: {e}", fg=ERR); return
         extra = "  Now click Start Host Server too (if you haven't)." if self.mode.get() == "host" and not self.server else ""

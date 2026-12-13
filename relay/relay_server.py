@@ -27,10 +27,21 @@ Types / bodies:
   16 WARP       req_id u32, zone u16, pad 2, x f32, y f32, z f32                                 (20)
   17 WARP_ACK   req_id u32, status u8, pad 3                                                     (8)
   20 JSON       UTF-8 JSON object (companion <-> relay only)
-Status codes: 0 ok, 1 not ready (battle/no field), 2 invalid, 3 bag full, 4 mismatch, 5 other zone.
+ v0.4 (games ignore unknown types, so v0.3 clients keep working):
+  18 BOX_REQ    op_id u32, idx u8, pad 3, expect_pid u32                                         (12)
+  19 BOX_DATA   op_id u32, idx u8, status u8, species u16, pid u32, data 344s                    (356)
+  21 BOX_REMOVE op_id u32, idx u8, pad 3, pid u32  (PokeParty::RemoveMember)                     (12)
+  22 BOX_ADD    op_id u32, pad 4, pid u32, data 344s (deserialize into m_member[count], count+1)  (356)
+  23 BOX_ACK    op_id u32, op u8 (1 remove, 2 add), status u8, pad 2, pid u32                    (12)
+  24 DEX        493 bytes, one per species: bits0-1 GET_STATUS, 4 male, 8 female, 16/32 shiny m/f (493)
+  25 DEX_SYNC   493 bytes union (relay -> game, applied with ZukanWork::SetPoke)                 (493)
+  26 EMOTE      from_slot u8, emote u8, pad 2 (remote clone does a 250 ms hop)                   (4)
+Status codes: 0 ok, 1 not ready (battle/no field), 2 invalid, 3 bag full, 4 mismatch, 5 other zone,
+  6 last usable Pokemon, 7 walking partner.
 Run:  python relay_server.py --port 27015
 """
 import argparse, json, os, socket, struct, time, select
+import coop_shared as CS
 
 MAGIC = b"BDCO"; VER = 2
 HELLO, WELCOME, STATE, BYE, PEER_LEFT, PING, FULL = 1, 2, 3, 4, 5, 6, 7
@@ -53,12 +64,20 @@ TRADE_ACK_B = struct.Struct("<IBBxxI")
 WARP_B = struct.Struct("<IHxxfff")
 WARP_ACK_B = struct.Struct("<IBxxx")
 PKM_SIZE = 344
+# v0.4 (20 = JSON stays): shared box, shared dex, emotes
+BOX_REQ, BOX_DATA, BOX_REMOVE, BOX_ADD, BOX_ACK, DEX, DEX_SYNC, EMOTE = 18, 19, 21, 22, 23, 24, 25, 26
+BOX_REQ_B = struct.Struct("<IBxxxI")      # op_id, party idx, expect_pid                 (12)
+BOX_DATA_H = struct.Struct("<IBBHI")      # op_id, idx, status, species, pid + 344s       (356)
+BOX_REMOVE_B = struct.Struct("<IBxxxI")   # op_id, party idx, pid                         (12)
+BOX_ADD_H = struct.Struct("<IBxxxI")      # op_id, 0, pid + 344s                           (356)
+BOX_ACK_B = struct.Struct("<IBBxxI")      # op_id, op (1 remove / 2 add), status, pid     (12)
+EMOTE_B = struct.Struct("<BBxx")          # from slot, emote code                          (4)
 TIMEOUT = 10.0
 MAX_PER_ROOM = 4
 MONEY_MAX, ITEM_MAX, QTY_MAX = 999999, 1822, 999
 TRADE_RETRY, TRADE_TIMEOUT = 2.0, 20.0
 PF_PRESENT, PF_SHINY, PF_EGG, PF_FAINTED = 1, 2, 4, 8
-STATUS_TEXT = {0: "ok", 1: "not ready (battle / not in field)", 2: "invalid", 3: "bag full", 4: "mismatch", 5: "not in the same area"}
+STATUS_TEXT = {0: "ok", 1: "not ready (battle / not in field)", 2: "invalid", 3: "bag full", 4: "mismatch", 5: "not in the same area", 6: "keep at least one usable Pokemon in the party", 7: "that is your walking partner (deposit a slot after it)"}
 
 
 def pack(ptype, slot, room, body=b""):
@@ -116,7 +135,7 @@ def parse_state(body):
 
 
 class Relay:
-    def __init__(self, timeout=TIMEOUT, clock=time.monotonic, backup_dir=None):
+    def __init__(self, timeout=TIMEOUT, clock=time.monotonic, backup_dir=None, box_root=None):
         self.rooms = {}   # room -> {slot: {"addr","last","name","avatar","sex","state","party","status"}}
         self.companions = {}  # room -> {addr: {"slot","name","last"}}
         self.trades = {}  # room -> trade dict
@@ -125,6 +144,12 @@ class Relay:
         self.backup_dir = backup_dir or os.path.join(os.path.expanduser("~"), "BDSPCoop", "trade_backups")
         self.next_id = 1
         self.log = []  # (room, event dict) history for tests / UI
+        self.box = CS.SharedBox(box_root)
+        self.box_ops = {}  # op id -> dict
+        self.last_party = {}  # (room, slot) -> (party body, time) - survives disconnects for box recovery
+        self.dex_union = {}  # room -> bytes
+        self.dex_recent = {}  # room -> [(species, status, name)]
+        self.dex_enabled = {}  # room -> bool
 
     # ---------- helpers ----------
     def _id(self):
@@ -177,6 +202,8 @@ class Relay:
                         if m.get(k):
                             out.append((pack(t, s, room, m[k]), addr))
                 out.append((pack_json(RELAY_SLOT, room, self.trade_state(room)), addr))
+                out.append((pack_json(RELAY_SLOT, room, self.box_state()), addr))
+                out.append((pack_json(RELAY_SLOT, room, self.dex_state(room)), addr))
                 return out
             mine = next((s for s, m in members.items() if m["addr"] == addr), None)
             if mine is None:
@@ -184,7 +211,7 @@ class Relay:
                 if not free:
                     return [(pack(FULL, 0xFF, room), addr)]
                 mine = free[0]
-            members[mine] = {"addr": addr, "last": now, "name": name, "avatar": avatar, "sex": sex, "state": None, "party": None, "status": None}
+            members[mine] = {"addr": addr, "last": now, "name": name, "avatar": avatar, "sex": sex, "state": None, "party": None, "status": None, "party_t": 0.0, "dex": None}
             out.append((pack(WELCOME, mine, room, WELCOME_B.pack(mine, MAX_PER_ROOM)), addr))
             for s, m in members.items():
                 if s != mine and m["state"]:
@@ -218,7 +245,8 @@ class Relay:
             pkt = pack(STATE, slot, room, m["state"])
             out += [(pkt, a) for a in others] + self._comp_out(room, pkt)
         elif ptype == PARTY and len(body) >= PARTY_B_SIZE:
-            m["party"] = body[:PARTY_B_SIZE]
+            m["party"] = body[:PARTY_B_SIZE]; m["party_t"] = now
+            self.last_party[(room, slot)] = (m["party"], now)
             out += self._comp_out(room, pack(PARTY, slot, room, m["party"]))
         elif ptype == STATUS and len(body) >= STATUS_B.size:
             m["status"] = body[:STATUS_B.size]
@@ -232,6 +260,10 @@ class Relay:
         elif ptype == WARP_ACK and len(body) >= WARP_ACK_B.size:
             rid, st = WARP_ACK_B.unpack_from(body)
             out += self._event(room, {"op": "warp_ack", "id": rid, "slot": slot, "status": st, "status_text": STATUS_TEXT.get(st, str(st))})
+        elif ptype in (BOX_DATA, BOX_ACK):
+            out += self._box_from_game(room, slot, ptype, body)
+        elif ptype == DEX and len(body) >= CS.DEX_N:
+            out += self._dex_from_game(room, slot, bytes(body[:CS.DEX_N]))
         elif ptype == BYE:
             out += self._drop(room, slot)
         elif ptype == PING:
@@ -275,7 +307,187 @@ class Relay:
             return self._trade_cmd(room, me, op, msg, err)
         if op == "roster":
             return [(pack_json(RELAY_SLOT, room, self.roster(room)), addr)]
+        if op in ("box_deposit", "box_withdraw"):
+            if me is None or me not in members:
+                return err("your game is not connected (companion name must match your in-game co-op name)")
+            return self._box_cmd(room, me, op, msg, err)
+        if op == "box_state":
+            return [(pack_json(RELAY_SLOT, room, self.box_state()), addr)]
+        if op == "dex_toggle":
+            self.dex_enabled[room] = bool(msg.get("on", True))
+            out = self._event(room, self.dex_state(room))
+            return out + (self._dex_push(room) if self.dex_enabled[room] else [])
+        if op == "emote":
+            key = msg.get("emote")
+            if key not in CS.EMOTES:
+                return err("unknown emote")
+            code, icon, label = CS.EMOTES[key]
+            frm = members[me]["name"] if me in members else c["name"]
+            out = []
+            if me in members:
+                pkt = pack(EMOTE, RELAY_SLOT, room, EMOTE_B.pack(me, code))
+                out += [(pkt, o["addr"]) for s, o in members.items() if s != me]
+            return out + self._event(room, {"op": "emote", "from": me, "from_name": frm, "emote": key, "icon": icon, "label": label})
         return []
+
+    # ---------- v0.4 shared PC box ----------
+    def box_state(self, note=""):
+        return {"op": "box_state", "slots": self.box.public(), "locked": sorted(self.box.locks), "note": note}
+
+    def _box_cmd(self, room, me, op, msg, err):
+        if any(o["room"] == room and o["player"] == me for o in self.box_ops.values()):
+            return err("a box move for you is already in progress")
+        p = parse_party(self.rooms[room][me]["party"]) if self.rooms[room][me]["party"] else None
+        if not p:
+            return err("party not received yet - walk around in-game for a second")
+        now = self.clock()
+        if op == "box_deposit":
+            idx = msg.get("idx")
+            if not isinstance(idx, int) or not 0 <= idx < 6:
+                return err("pick a party slot 1-6")
+            mon = p["mons"][idx]
+            if not mon:
+                return err("that party slot is empty")
+            if mon["egg"]:
+                return err("eggs can't go in the shared box")
+            g = CS.deposit_allowed(p["mons"], p["count"], idx, p["follow"] if p["follow"] != 0xFF else -1)
+            if g != CS.ST_OK:
+                return err(STATUS_TEXT.get(g, "not allowed"))
+            bs = self.box.free_slot(msg.get("box_slot") if isinstance(msg.get("box_slot"), int) else None)
+            if bs is None:
+                return err("shared box slot is not free" if isinstance(msg.get("box_slot"), int) else "shared box is full (30)")
+            oid = self._id()
+            o = {"id": oid, "kind": "deposit", "room": room, "player": me, "idx": idx, "pid": mon["pid"], "box_slot": bs, "phase": "req",
+                 "t": now, "last_send": now, "species": mon["species"], "level": mon["level"], "shiny": mon["shiny"]}
+            self.box_ops[oid] = o; self.box.locks[bs] = oid
+            return self._box_send(o) + self._event(room, self.box_state(f"{self.rooms[room][me]['name']} is depositing {mon['species']}..."))
+        bs = msg.get("box_slot")
+        if not isinstance(bs, int) or not 0 <= bs < CS.BOX_SLOTS or self.box.slots[bs] is None:
+            return err("that shared box slot is empty")
+        if bs in self.box.locks or self.box.slots[bs].get("pending"):
+            return err("that Pokemon is busy")
+        g = CS.withdraw_allowed(p["count"])
+        if g != CS.ST_OK:
+            return err("your party is full (6)")
+        entry = self.box.slots[bs]
+        data = self.box.data(bs)
+        backup = self.box.backup(data, f"withdraw_{room}_{self.rooms[room][me]['name']}_box{bs + 1}_species{entry.get('species', 0)}")
+        oid = self._id()
+        o = {"id": oid, "kind": "withdraw", "room": room, "player": me, "pid": entry["pid"], "box_slot": bs, "phase": "add",
+             "t": now, "last_send": now, "data": data, "backup": backup, "species": entry.get("species", 0)}
+        self.box_ops[oid] = o; self.box.locks[bs] = oid
+        return self._box_send(o) + self._event(room, self.box_state(f"{self.rooms[room][me]['name']} is withdrawing..."))
+
+    def _box_send(self, o):
+        m = self.rooms.get(o["room"], {}).get(o["player"])
+        if not m:
+            return []
+        if o["phase"] == "req":
+            pkt = pack(BOX_REQ, RELAY_SLOT, o["room"], BOX_REQ_B.pack(o["id"], o["idx"], o["pid"]))
+        elif o["phase"] == "remove":
+            pkt = pack(BOX_REMOVE, RELAY_SLOT, o["room"], BOX_REMOVE_B.pack(o["id"], o["idx"], o["pid"]))
+        else:
+            pkt = pack(BOX_ADD, RELAY_SLOT, o["room"], BOX_ADD_H.pack(o["id"], 0, o["pid"]) + o["data"])
+        return [(pkt, m["addr"])]
+
+    def _box_finish(self, o, ok, note):
+        self.box_ops.pop(o["id"], None); self.box.locks.pop(o["box_slot"], None)
+        room = o["room"]
+        ev = {"op": "box_done", "id": o["id"], "kind": o["kind"], "ok": ok, "player": o["player"], "box_slot": o["box_slot"],
+              "species": o.get("species", 0), "note": note}
+        return self._event(room, ev) + self._event(room, self.box_state(note))
+
+    def _box_from_game(self, room, slot, ptype, body):
+        if ptype == BOX_DATA and len(body) >= BOX_DATA_H.size + PKM_SIZE:
+            oid, idx, st, species, pid = BOX_DATA_H.unpack_from(body)
+            o = self.box_ops.get(oid)
+            if not o or o["player"] != slot or o["room"] != room or o["phase"] != "req":
+                return []
+            data = bytes(body[BOX_DATA_H.size:BOX_DATA_H.size + PKM_SIZE])
+            if st != 0 or pid != o["pid"] or idx != o["idx"] or struct.unpack_from("<I", data)[0] != pid:
+                return self._box_finish(o, False, f"deposit cancelled: {STATUS_TEXT.get(st, 'data mismatch') if st else 'data mismatch'} - nothing was changed")
+            name = self.rooms[room][slot]["name"]
+            o["backup"] = self.box.backup(data, f"deposit_{room}_{name}_slot{idx + 1}_species{species}")
+            self.box.put(o["box_slot"], data, {"pid": pid, "species": species, "level": o["level"], "shiny": o["shiny"], "depositor": name,
+                                               "ts": time.strftime("%Y-%m-%d %H:%M")}, pending=True)
+            o["phase"] = "remove"; o["t"] = o["last_send"] = self.clock()
+            return self._box_send(o)
+        if ptype == BOX_ACK and len(body) >= BOX_ACK_B.size:
+            oid, op, st, pid = BOX_ACK_B.unpack_from(body)
+            o = self.box_ops.get(oid)
+            if not o or o["player"] != slot or o["room"] != room or pid != o["pid"]:
+                return []
+            if o["kind"] == "deposit" and op == 1 and o["phase"] == "remove":
+                if st == 0:
+                    self.box.finalize(o["box_slot"])
+                    return self._box_finish(o, True, f"deposited into shared box slot {o['box_slot'] + 1}")
+                self.box.clear(o["box_slot"])  # rollback: the Pokemon is still in the party
+                return self._box_finish(o, False, f"deposit rolled back: {STATUS_TEXT.get(st, st)}")
+            if o["kind"] == "withdraw" and op == 2:
+                if st == 0:
+                    self.box.clear(o["box_slot"])
+                    return self._box_finish(o, True, "withdrawn to party")
+                return self._box_finish(o, False, f"withdraw failed: {STATUS_TEXT.get(st, st)} - it stays in the shared box")
+        return []
+
+    def _pid_in_party(self, room, slot, pid, since):
+        body, t = self.last_party.get((room, slot), (None, 0.0))
+        if not body or t <= since:
+            return None  # unknown
+        p = parse_party(body)
+        return any(x and x["pid"] == pid for x in p["mons"])
+
+    def _box_tick(self):
+        now = self.clock(); out = []
+        for o in list(self.box_ops.values()):
+            gone = o["player"] not in self.rooms.get(o["room"], {})
+            if gone or now - o["t"] > TRADE_TIMEOUT:
+                if o["phase"] == "req":
+                    out += self._box_finish(o, False, "deposit cancelled (disconnect/timeout) - nothing was changed")
+                elif o["phase"] == "remove":
+                    there = self._pid_in_party(o["room"], o["player"], o["pid"], o["t"])
+                    if there is False:
+                        self.box.finalize(o["box_slot"]); out += self._box_finish(o, True, "deposit confirmed from party snapshot")
+                    else:  # still in party or unknown: never lose it - keep it in the party, drop the box copy (backup kept)
+                        self.box.clear(o["box_slot"]); out += self._box_finish(o, False, f"deposit rolled back (disconnect/timeout). Backup: {o.get('backup')}")
+                else:
+                    there = self._pid_in_party(o["room"], o["player"], o["pid"], o["t"])
+                    if there:
+                        self.box.clear(o["box_slot"]); out += self._box_finish(o, True, "withdraw confirmed from party snapshot")
+                    else:
+                        out += self._box_finish(o, False, "withdraw cancelled (disconnect/timeout) - it stays in the shared box")
+                continue
+            if now - o["last_send"] >= TRADE_RETRY:
+                o["last_send"] = now; out += self._box_send(o)
+        return out
+
+    # ---------- v0.4 shared pokedex ----------
+    def dex_state(self, room):
+        u = self.dex_union.get(room) or bytes(CS.DEX_N)
+        seen, caught = CS.dex_counts(u)
+        return {"op": "dex_state", "enabled": self.dex_enabled.get(room, True), "seen": seen, "caught": caught,
+                "recent": [{"species": s, "status": st, "by": by} for s, st, by in self.dex_recent.get(room, [])[-12:]]}
+
+    def _dex_from_game(self, room, slot, dex):
+        members = self.rooms.get(room, {})
+        members[slot]["dex"] = dex
+        old = self.dex_union.get(room)
+        new = CS.dex_union([m["dex"] for m in members.values() if m.get("dex")] + ([old] if old else []))
+        self.dex_union[room] = new
+        diff = CS.dex_diff(old, new) if old else []
+        if diff:
+            rec = self.dex_recent.setdefault(room, [])
+            rec += [(s, st, members[slot]["name"]) for s, st in diff]
+            del rec[:-50]
+        out = self._event(room, self.dex_state(room)) if (diff or old is None) else []
+        return out + (self._dex_push(room) if self.dex_enabled.get(room, True) else [])
+
+    def _dex_push(self, room):
+        u = self.dex_union.get(room)
+        if not u:
+            return []
+        return [(pack(DEX_SYNC, RELAY_SLOT, room, u), m["addr"]) for m in self.rooms.get(room, {}).values()
+                if m.get("dex") and CS.dex_needs(m["dex"], u)]
 
     # ---------- trading ----------
     def _new_trade(self):
@@ -455,6 +667,7 @@ class Relay:
         out = [(pkt, o["addr"]) for o in members.values()] + self._comp_out(room, pkt)
         out += self._comp_out(room, pack_json(RELAY_SLOT, room, self.roster(room)))
         out += self._trade_tick(room)
+        out += self._box_tick()
         if not members and not self.companions.get(room):
             self.rooms.pop(room, None); self.companions.pop(room, None); self.trades.pop(room, None)
         return out
@@ -470,6 +683,7 @@ class Relay:
                     self.companions[room].pop(a, None)
             if room in self.rooms:
                 out += self._trade_tick(room)
+        out += self._box_tick()
         return out
 
 
@@ -500,10 +714,10 @@ def serve(host, port):
 
 class RelayThread:
     """Runs the relay in a background thread (used by the BDSPCoop.exe 'Start Host Server' button)."""
-    def __init__(self, host="0.0.0.0", port=27015, backup_dir=None):
+    def __init__(self, host="0.0.0.0", port=27015, backup_dir=None, box_root=None):
         import threading
         self.host, self.port = host, port
-        self.relay = Relay(backup_dir=backup_dir)
+        self.relay = Relay(backup_dir=backup_dir, box_root=box_root)
         self._stop = threading.Event()
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind((host, port))  # raises OSError if the port is busy

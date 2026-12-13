@@ -12,6 +12,10 @@ use std::time::{Duration, Instant};
 pub const MAX_SLOTS: usize = 4;
 static CLONES: [AtomicUsize; MAX_SLOTS] = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
 pub static RENDER: AtomicBool = AtomicBool::new(true);
+/// v0.4 emotes: a 250 ms, 0.45-unit Y hop on the remote clone (render-only, existing position writes).
+static mut HOPS: [Option<Instant>; MAX_SLOTS] = [None, None, None, None];
+pub fn hop(slot: u8) { if (slot as usize) < MAX_SLOTS { unsafe { (*core::ptr::addr_of_mut!(HOPS))[slot as usize] = Some(Instant::now()); } } }
+pub fn hop_offset(elapsed_ms: f32) -> f32 { if !(0.0..250.0).contains(&elapsed_ms) { 0.0 } else { 0.45 * (core::f32::consts::PI * elapsed_ms / 250.0).sin() } }
 
 struct Vis { pos: V3, yaw: f32 }
 struct MainState { last_zone: i32, settle_until: Option<Instant>, vis: [Option<Vis>; MAX_SLOTS], spawn_cd: [Option<Instant>; MAX_SLOTS] }
@@ -105,11 +109,23 @@ pub unsafe fn local_tick(player: Ptr, dt: f32) {
             v.pos = V3 { x: v.pos.x + dx * k, y: v.pos.y + dy * k, z: v.pos.z + dz * k };
             v.yaw = lerp_angle(v.yaw, r.yaw, k);
         }
-        game::wr(c, off::POS, v.pos);
+        let hops = &mut *core::ptr::addr_of_mut!(HOPS);
+        let lift = match hops[slot] { Some(t0) => { let ms = t0.elapsed().as_secs_f32() * 1000.0; if ms >= 250.0 { hops[slot] = None; } hop_offset(ms) } None => 0.0 };
+        let shown = V3 { x: v.pos.x, y: v.pos.y + lift, z: v.pos.z };
+        // v0.4 teleport-flicker fix. Every BaseEntity (our clone too, via its OnEnable registration) runs
+        // OnEarlyUpdate (0x205AB50: worldPosition = savedPosition = transform.position, yaw = savedYaw = euler.y)
+        // and OnPostLateUpdate (0x205A790: transform.position += worldPosition - savedPosition,
+        // euler.y += yawAngle - savedYawAngle). v0.3 wrote worldPosition AND transform, so PostLate added the
+        // delta a second time: x(n+1) = 2*target - x(n), an undamped flip between two mirrored spots.
+        // Now we write all four fields + transform consistently (exactly what BaseEntity::SetPositionDirect
+        // 0x205AC60 does for position), so PostLate's delta is zero and the clone sits exactly on target.
+        game::wr(c, off::POS, shown);
+        game::wr(c, off::SAVED_POS, shown);
         game::wr(c, off::YAW, v.yaw);
+        game::wr(c, off::SAVED_YAW, v.yaw);
         game::wr(c, off::MOVE_VECTOR, V3::default());
         let t = game::transform(c);
-        game::set_position(t, v.pos);
+        game::set_position(t, shown);
         game::set_euler(t, V3 { x: 0.0, y: v.yaw, z: 0.0 });
         game::anim_play(c, r.anim as i32, 0.15);
     }

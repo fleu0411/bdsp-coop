@@ -37,6 +37,8 @@ pub mod rva {
 pub mod off {
     pub const YAW: usize = 0x24;            // BaseEntity.yawAngle (degrees)
     pub const POS: usize = 0x28;            // BaseEntity.worldPosition
+    pub const SAVED_YAW: usize = 0x34;      // BaseEntity.savedYawAngle (transform euler.y captured in OnEarlyUpdate)
+    pub const SAVED_POS: usize = 0x38;      // BaseEntity.savedPosition (transform.position captured in OnEarlyUpdate)
     pub const MOVE_VECTOR: usize = 0x70;    // FieldObjectEntity.moveVector
     pub const IGNORE_PLAYER_COL: usize = 0x98; // FieldObjectEntity.IsIgnorePlayerCollision
     pub const ANIM_PLAYER: usize = 0xE0;    // FieldCharacterEntity._animationPlayer
@@ -172,3 +174,77 @@ pub unsafe fn cp_deserialize(p: Ptr, buf: &[u8; FULL_SIZE]) -> bool {
     fp::<extern "C" fn(Ptr, *const u8, *const u8)>(rva3::ACC_DESERIALIZE_FULL)(acc, buf.as_ptr(), NULL); true
 }
 pub unsafe fn set_position_direct(ent: Ptr, v: V3) { if alive(ent) { fp::<extern "C" fn(Ptr, V3, *const u8)>(rva3::BE_SET_POSITION_DIRECT)(ent, v, NULL) } }
+
+
+// ---------------- v0.4: shared box / shared dex / aura (all verified in dump.cs + disassembly) ----------------
+pub mod rva4 {
+    /// PokeParty::RemoveMember(uint idx): idx<=5 && count>0 && member MonsNo!=0, then Accessor::ClearData,
+    /// scootOver() (shifts members down), m_memberCount-- and marking-index fix-up. Game-owned removal.
+    pub const PARTY_REMOVE_MEMBER: usize = 0x23B94E0;
+    /// CoreParam::SetHp(uint): min(value, accessor max HP) then accessor setter (never above max).
+    pub const CP_SET_HP: usize = 0x23A6C00;
+    /// ZukanWork::get_work() : ZUKAN_WORK, a 0x108-byte struct returned via x8 (tail-calls PlayerWork::get_zukan,
+    /// which memcpys 0x108 bytes from PlayerWork+0x130).
+    pub const ZUKAN_GET_WORK: usize = 0x1C756E0;
+    /// ZukanWork::SetPoke(uint monsno, GET_STATUS get, Sex sex, int form, bool color): monsno 1..=493,
+    /// get_status[monsno-1] = max(old, get); sets male/female(_color) flag by sex/color; form flags.
+    pub const ZUKAN_SET_POKE: usize = 0x1C73FF0;
+}
+pub mod off4 {
+    pub const ZK_STATUS: usize = 0;       // ZUKAN_WORK.get_status : GET_STATUS[] (int)
+    pub const ZK_MALE_COLOR: usize = 1;   // .male_color_flag : bool[]   (index in usize words)
+    pub const ZK_FEMALE_COLOR: usize = 2; // .female_color_flag
+    pub const ZK_MALE: usize = 3;         // .male_flag
+    pub const ZK_FEMALE: usize = 4;       // .female_flag
+}
+pub const DEX_MAX: usize = 493; // SetPoke bounds check: monsno-1 <= 0x1EC
+pub const DEX_SEE: u8 = 2; pub const DEX_GET: u8 = 3; // GET_STATUS
+pub const DXF_MALE: u8 = 4; pub const DXF_FEMALE: u8 = 8; pub const DXF_MALE_COLOR: u8 = 16; pub const DXF_FEMALE_COLOR: u8 = 32;
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct ZukanRaw { pub w: [usize; 33] } // 33 * 8 = 0x108
+
+pub unsafe fn party_count(party: Ptr) -> u32 { if party.is_null() { 0 } else { rd(party, off3::PARTY_COUNT) } }
+pub unsafe fn party_remove(party: Ptr, idx: u32) {
+    if party.is_null() || idx >= 6 { return; }
+    fp::<extern "C" fn(Ptr, u32, *const u8)>(rva4::PARTY_REMOVE_MEMBER)(party, idx, NULL)
+}
+/// Withdraw = PokeParty::AddMember (0x23B90F0) minus its static managed buffer: deserialize into the
+/// preallocated m_member[count] (PokeParty::.ctor builds all 6 PokemonParam objects), verify, then count+1.
+/// Returns the member or null (count unchanged on any failure).
+pub unsafe fn party_append(party: Ptr, buf: &[u8; FULL_SIZE], expect_pid: u32) -> Ptr {
+    if party.is_null() { return core::ptr::null_mut(); }
+    let count: u32 = rd(party, off3::PARTY_COUNT);
+    let arr: Ptr = rd(party, off3::PARTY_MEMBERS);
+    if count >= 6 || arr.is_null() { return core::ptr::null_mut(); }
+    let len: usize = rd(arr, off::ARRAY_LEN);
+    if count as usize >= len { return core::ptr::null_mut(); }
+    let m: Ptr = rd(arr, off3::ARRAY_DATA + count as usize * 8);
+    if m.is_null() || rd::<Ptr>(m, off3::CP_ACCESSOR).is_null() { return core::ptr::null_mut(); }
+    if !cp_deserialize(m, buf) { return core::ptr::null_mut(); }
+    if cp_is_null(m) || cp_monsno(m) <= 0 || cp_pid(m) != expect_pid { return core::ptr::null_mut(); }
+    wr::<u32>(party, off3::PARTY_COUNT, count + 1);
+    m
+}
+pub unsafe fn cp_set_hp(p: Ptr, v: u32) { fp::<extern "C" fn(Ptr, u32, *const u8)>(rva4::CP_SET_HP)(p, v, NULL) }
+
+/// One byte per species (index monsno-1): bits0-1 GET_STATUS, then DXF_* flags.
+pub unsafe fn dex_read(out: &mut [u8; DEX_MAX]) -> bool {
+    let z: ZukanRaw = fp::<extern "C" fn(*const u8) -> ZukanRaw>(rva4::ZUKAN_GET_WORK)(NULL);
+    let st = z.w[off4::ZK_STATUS] as Ptr;
+    if st.is_null() || rd::<usize>(st, off::ARRAY_LEN) < DEX_MAX { return false; }
+    let arr = |k: usize| -> Ptr { let a = z.w[k] as Ptr; if !a.is_null() && rd::<usize>(a, off::ARRAY_LEN) >= DEX_MAX { a } else { core::ptr::null_mut() } };
+    let (mc, fc, m, f) = (arr(off4::ZK_MALE_COLOR), arr(off4::ZK_FEMALE_COLOR), arr(off4::ZK_MALE), arr(off4::ZK_FEMALE));
+    let flag = |a: Ptr, i: usize| -> bool { !a.is_null() && rd::<u8>(a, off3::ARRAY_DATA + i) != 0 };
+    for i in 0..DEX_MAX {
+        let s = rd::<i32>(st, off3::ARRAY_DATA + i * 4).clamp(0, 3) as u8;
+        let mut b = s;
+        if flag(m, i) { b |= DXF_MALE; } if flag(f, i) { b |= DXF_FEMALE; }
+        if flag(mc, i) { b |= DXF_MALE_COLOR; } if flag(fc, i) { b |= DXF_FEMALE_COLOR; }
+        out[i] = b;
+    }
+    true
+}
+pub unsafe fn dex_set(monsno: u32, status: u8, sex: u32, color: bool) {
+    if !(1..=DEX_MAX as u32).contains(&monsno) || !(DEX_SEE..=DEX_GET).contains(&status) || sex > 1 { return; }
+    fp::<extern "C" fn(u32, i32, u32, i32, bool, *const u8)>(rva4::ZUKAN_SET_POKE)(monsno, status as i32, sex, 0, color, NULL)
+}

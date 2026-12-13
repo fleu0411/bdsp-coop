@@ -225,3 +225,18 @@ Not started (planned after v0.3 is boot-tested).
 **Audit:** the only "sd:" path string in plugin/src is in net.rs load_config, and it is now guarded. Nothing else uses std::fs. The sdmount.rs and lib.rs mentions of "sd:" are log or comment text only.
 **What runs after load_config:** sockinit::init(), which allocates a 6 MB pool (null-checked) and calls nn::socket::Initialize. If that succeeds, it looks up the three nn::socket symbols with nn::ro::LookupSymbol, and a symbol it can't find is skipped. Then net::start binds a non-blocking UDP socket and returns false if the bind fails. None of these steps abort on failure. Not yet exercised on Ryujinx.
 
+
+
+## v0.4.0 (verified RVAs, build F87FC6075104EC4D9642A4AA6BB22216)
+Each RVA below was checked in dump.cs and by disassembly:
+- **PokeParty::RemoveMember(uint) 0x23B94E0**: checks idx<=5, count>0 and MonsNo!=0, then does Accessor::ClearData, scootOver 0x23B9780, m_memberCount-- and the marking fix-up.
+- **PokeParty::AddMember 0x23B90F0** (the reference for withdraw): it requires count<=5, serializes the source, Deserialize_FullData into m_member[count] (all 6 objects are preallocated by .ctor 0x23B8E60), then count++. The plugin does the same with Deserialize_FullData(void*) 0x269FD50 and only increments after verifying the pid.
+- **CoreParam::SetHp(uint) 0x23A6C00**: min(value, max HP), then the accessor setter.
+- **ZukanWork::get_work() 0x1C756E0**: returns a 0x108-byte ZUKAN_WORK through x8 (copied from PlayerWork+0x130). Fields: get_status int[] at 0x0, male_color 0x8, female_color 0x10, male 0x18, female 0x20.
+- **ZukanWork::SetPoke(uint monsno, GET_STATUS, Sex, int form, bool color) 0x1C73FF0**: bounds monsno-1<=0x1EC, sets status = max(old, new), and sets the gender/shiny flag by sex/color. GET_STATUS: NONE 0, UWASA 1, SEE 2, GET 3. Sex: MALE 0, FEMALE 1, UNKNOWN 2.
+- **BaseEntity::OnEarlyUpdate 0x205AB50 / OnPostLateUpdate 0x205A790**: early sets world=saved=transform.pos and yaw=savedYaw=euler.y. Post-late does transform += world − saved and euler.y += yaw − savedYaw. BaseEntity.savedYawAngle is at 0x34 and savedPosition at 0x38. Root cause of the v0.3 flicker: x(n+1) = 2·target − x(n).
+- Protocol v2 gained new types 18,19,21–26 (see relay_server.py). v0.3 clients ignore them.
+- Boot fixes are unchanged: patched subsdk9, guarded sd: read, sockinit, and zero thread spawns (main-thread pump).
+- Emotes use no new game RVA, only the existing clone position writes (a 250 ms Y hop).
+- STATE packets now drop out-of-order sequence numbers.
+

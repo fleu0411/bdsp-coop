@@ -3,6 +3,7 @@ Soul-Link pairing and the UDP companion client. Used by BDSPCoop.exe and the pyt
 import json, os, socket, struct, threading, time
 import relay_server as R
 from coop_data import SPECIES, ZONE_CODES
+import coop_shared as CS
 
 CITY = {"C01": "Jubilife City", "C02": "Canalave City", "C03": "Oreburgh City", "C04": "Eterna City", "C05": "Hearthome City",
         "C06": "Pastoria City", "C07": "Veilstone City", "C08": "Sunyshore City", "C09": "Snowpoint City", "C10": "Pokemon League",
@@ -194,6 +195,26 @@ class Dashboard:
     """Headless model behind the Live Co-op / Soul-Link / Gift / Trade tabs."""
     def __init__(self, soul_path):
         self.live = LiveState(); self.soul = SoulLink(soul_path); self.feed = []; self.trade = {"phase": "idle", "offers": {}, "confirm": []}
+        # v0.4
+        self.box = {"slots": [None] * CS.BOX_SLOTS, "locked": [], "note": ""}
+        self.dex = {"enabled": True, "seen": 0, "caught": 0, "recent": []}
+        self.emotes = []  # [{"t", "from", "from_name", "emote", "icon", "label"}]
+        self.banner = None  # latest emote banner {"text", "until"}
+
+    def aura(self, a, b):
+        """(active, distance) between two player slots from their live STATE packets."""
+        return CS.aura_info(self.live.state.get(a), self.live.state.get(b))
+
+    def map_marker(self, slot):
+        st = self.live.state.get(slot)
+        if not st:
+            return None
+        pt = CS.zone_map_point(st["zone"], ZONE_CODES)
+        if not pt:
+            return None
+        recent = [e for e in self.emotes if e["from"] == slot and time.time() - e["t"] < 4.0]
+        return {"slot": slot, "name": self.live.name(slot), "x": pt[0], "y": pt[1], "area": pt[2], "zone": st["zone"],
+                "pos": st["pos"], "emote": recent[-1]["icon"] if recent else None}
 
     def add(self, evs):
         for e in evs:
@@ -230,6 +251,20 @@ class Dashboard:
                 evs = [{"type": "gift", "text": f"Gift #{msg['id']} to {msg['to_name']}: {'received!' if msg['status'] == 0 else 'FAILED - ' + msg['status_text']}"}]
             elif op == "warp_ack":
                 evs = [{"type": "warp", "text": "Warp: " + ("done!" if msg["status"] == 0 else msg["status_text"])}]
+            elif op == "box_state":
+                self.box = msg
+            elif op == "box_done":
+                verb = "deposited" if msg["kind"] == "deposit" else "withdrew"
+                evs = [{"type": "box", "text": (f"Shared Box: {self.live.name(msg['player'])} {verb} {species_name(msg.get('species', 0))}" if msg["ok"] else "Shared Box: " + msg["note"])}]
+            elif op == "dex_state":
+                old = {(r["species"], r["status"]) for r in self.dex.get("recent", [])}
+                self.dex = msg
+                evs = [{"type": "dex", "text": f"Pokedex: {r['by']} {'caught' if r['status'] == 3 else 'saw'} {species_name(r['species'])} - synced"}
+                       for r in msg.get("recent", []) if (r["species"], r["status"]) not in old][-5:]
+            elif op == "emote":
+                e = dict(msg, t=time.time()); self.emotes.append(e); del self.emotes[:-50]
+                self.banner = {"text": f"{msg['from_name']}: {msg['icon']} {msg['label']}", "until": time.time() + 3.0}
+                evs = [{"type": "emote", "text": f"{msg['from_name']} {msg['icon']} {msg['label']}"}]
             elif op == "error":
                 evs = [{"type": "error", "text": f"Error ({msg.get('for')}): {msg['text']}"}]
         extra = []
