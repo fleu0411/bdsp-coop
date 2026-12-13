@@ -72,6 +72,7 @@ class GuiLayout(unittest.TestCase):
             app.quit()
 
 
+@unittest.skipUnless(os.environ.get("DISPLAY") or sys.platform == "win32", "needs a display (run under xvfb-run)")
 class RoomFlow(unittest.TestCase):
     def test_host_start_makes_invite_and_join_resolves(self):
         import room_invite as RI
