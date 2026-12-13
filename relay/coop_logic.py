@@ -1,0 +1,238 @@
+"""Companion-side logic (pure Python, no Tk): live party tracking, activity-feed event detection,
+Soul-Link pairing and the UDP companion client. Used by BDSPCoop.exe and the pytest suite."""
+import json, os, socket, struct, threading, time
+import relay_server as R
+from coop_data import SPECIES, ZONE_CODES
+
+CITY = {"C01": "Jubilife City", "C02": "Canalave City", "C03": "Oreburgh City", "C04": "Eterna City", "C05": "Hearthome City",
+        "C06": "Pastoria City", "C07": "Veilstone City", "C08": "Sunyshore City", "C09": "Snowpoint City", "C10": "Pokemon League",
+        "C11": "Fight Area", "T01": "Twinleaf Town", "T02": "Sandgem Town", "T03": "Floaroma Town", "T04": "Solaceon Town",
+        "T05": "Celestic Town", "T06": "Survival Area", "T07": "Resort Area"}
+GIFT_ITEMS = [("Poke Ball", 4), ("Great Ball", 3), ("Ultra Ball", 2), ("Master Ball", 1), ("Potion", 17), ("Super Potion", 26),
+              ("Hyper Potion", 25), ("Max Potion", 24), ("Full Restore", 23), ("Revive", 28), ("Max Revive", 29), ("Rare Candy", 50),
+              ("Escape Rope", 78), ("Repel", 79), ("Max Repel", 77)]
+
+
+def species_name(n):
+    return SPECIES[n] if 0 < n < len(SPECIES) else f"#{n}"
+
+
+def zone_name(z):
+    code = ZONE_CODES.get(z, f"zone {z}")
+    base = code[:3]
+    if code.startswith("R") and code[1:4].isdigit():
+        return f"Route {code[1:4]}" + (" (inside)" if len(code) > 4 else "")
+    if base in CITY:
+        return CITY[base] + (" (inside)" if len(code) > 3 else "")
+    return code
+
+
+def mon_label(m):
+    if not m:
+        return "-"
+    if m.get("egg"):
+        return "Egg"
+    return f"{'* ' if m.get('shiny') else ''}{species_name(m['species'])} Lv{m['level']}"
+
+
+class LiveState:
+    """Tracks every player's latest party/status and turns diffs into activity-feed events."""
+    def __init__(self):
+        self.names = {}; self.party = {}; self.status = {}; self.state = {}
+        self.seen = {}  # slot -> {pid: dict}
+
+    def name(self, slot):
+        return self.names.get(slot, f"Player {slot + 1}")
+
+    def on_party(self, slot, party):
+        events = []; old = self.party.get(slot)
+        zone = (self.status.get(slot) or {}).get("zone")
+        seen = self.seen.setdefault(slot, {})
+        cur = {m["pid"]: m for m in party["mons"] if m}
+        if old is not None:
+            oldp = {m["pid"]: m for m in old["mons"] if m}
+            for pid, m in cur.items():
+                o = oldp.get(pid)
+                if o is None and pid not in seen and not m["egg"]:
+                    events.append({"type": "catch", "slot": slot, "pid": pid, "species": m["species"], "shiny": m["shiny"], "zone": zone,
+                                   "text": f"{self.name(slot)} got {'a SHINY ' if m['shiny'] else ''}{species_name(m['species'])} (Lv{m['level']})"
+                                           + (f" on {zone_name(zone)}" if zone is not None else "")})
+                elif o is not None and m["fainted"] and not o["fainted"]:
+                    events.append({"type": "faint", "slot": slot, "pid": pid, "species": m["species"],
+                                   "text": f"{self.name(slot)}'s {species_name(m['species'])} fainted!"})
+                elif o is not None and o["egg"] and not m["egg"]:
+                    events.append({"type": "hatch", "slot": slot, "pid": pid, "species": m["species"], "shiny": m["shiny"],
+                                   "text": f"{self.name(slot)}'s egg hatched into {'a SHINY ' if m['shiny'] else ''}{species_name(m['species'])}!"})
+                elif o is not None and o["species"] != m["species"] and not m["egg"]:
+                    events.append({"type": "evolve", "slot": slot, "pid": pid, "text": f"{self.name(slot)}'s {species_name(o['species'])} evolved into {species_name(m['species'])}!"})
+        else:
+            for pid, m in cur.items():
+                if m["shiny"]:
+                    events.append({"type": "shiny", "slot": slot, "pid": pid, "species": m["species"], "text": f"{self.name(slot)} has a shiny {species_name(m['species'])} in the party"})
+        for pid, m in cur.items():
+            seen[pid] = m
+        self.party[slot] = party
+        return events
+
+    def on_status(self, slot, st):
+        events = []; old = self.status.get(slot)
+        if old:
+            if st["badges"] > old["badges"]:
+                events.append({"type": "badge", "slot": slot, "text": f"{self.name(slot)} earned badge #{st['badges']}!"})
+            if st["zone"] != old["zone"]:
+                events.append({"type": "zone", "slot": slot, "zone": st["zone"], "text": f"{self.name(slot)} entered {zone_name(st['zone'])}"})
+        self.status[slot] = st
+        return events
+
+
+class SoulLink:
+    """Pairs P1/P2 Pokemon caught on the same route; persisted to JSON."""
+    def __init__(self, path):
+        self.path = path; self.enabled = True; self.pairs = []  # [{"a":[slot,pid,species],"b":[...],"zone":z}]
+        self.pending = {}  # zone -> {slot: [slot,pid,species]}
+        if os.path.exists(path):
+            try:
+                d = json.load(open(path))
+                self.enabled = d.get("enabled", True); self.pairs = d.get("pairs", [])
+                self.pending = {int(k): {int(s): v for s, v in vv.items()} for k, vv in d.get("pending", {}).items()}
+            except (ValueError, OSError):
+                pass
+
+    def save(self):
+        os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+        with open(self.path, "w") as f:
+            json.dump({"enabled": self.enabled, "pairs": self.pairs, "pending": {str(k): {str(s): v for s, v in vv.items()} for k, vv in self.pending.items()}}, f, indent=1)
+
+    def linked(self, slot, pid):
+        for p in self.pairs:
+            if tuple(p["a"][:2]) == (slot, pid): return p["b"]
+            if tuple(p["b"][:2]) == (slot, pid): return p["a"]
+        return None
+
+    def pair(self, a, b, zone=None):
+        self.unpair(a[0], a[1]); self.unpair(b[0], b[1])
+        self.pairs.append({"a": list(a), "b": list(b), "zone": zone}); self.save()
+
+    def unpair(self, slot, pid):
+        n = len(self.pairs)
+        self.pairs = [p for p in self.pairs if tuple(p["a"][:2]) != (slot, pid) and tuple(p["b"][:2]) != (slot, pid)]
+        if len(self.pairs) != n: self.save()
+
+    def on_event(self, ev):
+        """Feed LiveState events in; returns extra feed events (pairing / linked faint alerts)."""
+        if not self.enabled:
+            return []
+        out = []
+        if ev["type"] == "catch" and ev.get("zone") is not None:
+            z = ev["zone"]; slots = self.pending.setdefault(z, {})
+            if ev["slot"] in slots:
+                return out  # first encounter per route only
+            slots[ev["slot"]] = [ev["slot"], ev["pid"], ev["species"]]
+            others = [v for s, v in slots.items() if s != ev["slot"]]
+            if others and not self.linked(*others[0][:2]):
+                self.pair(others[0], slots[ev["slot"]], z)
+                out.append({"type": "soul_pair", "text": f"SOUL-LINK: {species_name(others[0][2])} <-> {species_name(ev['species'])} ({zone_name(z)})"})
+            self.save()
+        elif ev["type"] == "faint":
+            partner = self.linked(ev["slot"], ev["pid"])
+            if partner:
+                out.append({"type": "soul_faint", "slot": ev["slot"], "partner": partner,
+                            "text": f"!!! SOUL-LINK BROKEN: {species_name(ev['species'])} fainted - its partner {species_name(partner[2])} (player {partner[0] + 1}) must be boxed/released !!!"})
+        return out
+
+
+class CompanionClient:
+    """UDP companion client: joins the room as role=1 and collects packets for the GUI thread."""
+    def __init__(self, server, port, room, name, on_packet=None):
+        self.addr = (server, int(port)); self.room = room.upper()[:8]; self.name = name[:16]
+        self.slot = None; self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); self.sock.settimeout(0.2)
+        self.on_packet = on_packet; self._stop = threading.Event(); self.inbox = []; self.lock = threading.Lock()
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+
+    def start(self):
+        self.thread.start(); return self
+
+    def hello(self):
+        self.sock.sendto(R.pack(R.HELLO, 0xFF, self.room, R.HELLO_B.pack(self.name.encode(), 0, 0) + b"\x01"), self.addr)
+
+    def send(self, obj):
+        if self.slot is None: return False
+        self.sock.sendto(R.pack_json(self.slot, self.room, obj), self.addr); return True
+
+    def _loop(self):
+        last_hello = 0; last_ping = time.monotonic()
+        while not self._stop.is_set():
+            now = time.monotonic()
+            if self.slot is None and now - last_hello > 1: self.hello(); last_hello = now
+            if self.slot is not None and now - last_ping > 3:
+                self.sock.sendto(R.pack(R.PING, self.slot, self.room), self.addr); last_ping = now
+            try:
+                data, _ = self.sock.recvfrom(4096)
+            except (socket.timeout, OSError):
+                continue
+            p = R.unpack(data)
+            if not p: continue
+            t, slot, room, body = p
+            if t == R.WELCOME: self.slot = body[0]
+            with self.lock: self.inbox.append((t, slot, body))
+            if self.on_packet: self.on_packet(t, slot, body)
+
+    def drain(self):
+        with self.lock:
+            items, self.inbox = self.inbox, []
+        return items
+
+    def stop(self):
+        self._stop.set()
+        try:
+            if self.slot is not None: self.sock.sendto(R.pack(R.BYE, self.slot, self.room), self.addr)
+        except OSError: pass
+        self.thread.join(1); self.sock.close()
+
+
+class Dashboard:
+    """Headless model behind the Live Co-op / Soul-Link / Gift / Trade tabs."""
+    def __init__(self, soul_path):
+        self.live = LiveState(); self.soul = SoulLink(soul_path); self.feed = []; self.trade = {"phase": "idle", "offers": {}, "confirm": []}
+
+    def add(self, evs):
+        for e in evs:
+            self.feed.append(time.strftime("%H:%M:%S ") + e["text"])
+        del self.feed[:-300]
+
+    def process(self, t, slot, body):
+        evs = []
+        if t == R.PARTY:
+            p = R.parse_party(body)
+            if p: evs = self.live.on_party(slot, p)
+        elif t == R.STATUS:
+            s = R.parse_status(body)
+            if s: evs = self.live.on_status(slot, s)
+        elif t == R.STATE:
+            self.live.state[slot] = R.parse_state(body)
+        elif t == R.PEER_LEFT and body:
+            evs = [{"type": "left", "text": f"{self.live.name(body[0])} disconnected"}]
+        elif t == R.JSON:
+            try: msg = json.loads(body.decode())
+            except (ValueError, UnicodeDecodeError): return []
+            op = msg.get("op")
+            if op == "roster":
+                self.live.names = {p["slot"]: p["name"] for p in msg["players"]}
+            elif op == "trade_state":
+                self.trade = msg
+                if msg.get("note"): evs = [{"type": "trade", "text": "Trade: " + msg["note"]}]
+            elif op == "trade_done":
+                evs = [{"type": "trade", "text": "TRADE DONE: " + ", ".join(f"{s['name']} got {species_name(s['got'])}" for s in msg["swapped"])}]
+            elif op == "gift_sent":
+                what = f"{msg['amount']} Pokedollars" if msg["kind"] == "money" else f"{msg['amount']}x item {msg['item']}"
+                evs = [{"type": "gift", "text": f"{msg['from_name']} sent {what} to {msg['to_name']}"}]
+            elif op == "gift_ack":
+                evs = [{"type": "gift", "text": f"Gift #{msg['id']} to {msg['to_name']}: {'received!' if msg['status'] == 0 else 'FAILED - ' + msg['status_text']}"}]
+            elif op == "warp_ack":
+                evs = [{"type": "warp", "text": "Warp: " + ("done!" if msg["status"] == 0 else msg["status_text"])}]
+            elif op == "error":
+                evs = [{"type": "error", "text": f"Error ({msg.get('for')}): {msg['text']}"}]
+        extra = []
+        for e in evs: extra += self.soul.on_event(e)
+        self.add(evs + extra)
+        return evs + extra

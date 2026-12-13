@@ -88,3 +88,87 @@ pub unsafe fn anim_play(ent: Ptr, idx: i32, blend: f32) {
     if (idx as usize) >= len || rd::<i32>(ap, off::AP_CURRENT_INDEX) == idx { return; }
     fp::<extern "C" fn(Ptr, i32, f32, f32, *const u8)>(rva::AP_PLAY)(ap, idx, blend, 0.0, NULL)
 }
+
+
+// ---------------- v0.3: party / money / items / trade / warp (all verified in dump.cs + disassembly) ----------------
+pub mod rva3 {
+    pub const PW_GET_PARTY: usize = 0x1BB7340;      // PlayerWork::get_playerParty() : PokeParty  (static)
+    pub const PW_GET_MONEY: usize = 0x1BBA490;      // PlayerWork::GetMoney() : int  (reads instance+0xEC = MYSTATUS.gold)
+    pub const PW_SET_MONEY: usize = 0x1BBA430;      // PlayerWork::SetMoney(int)     (plain store, no clamp -> we clamp)
+    pub const PW_GET_BADGE: usize = 0x1BB9F80;      // PlayerWork::get_badge() : byte (MYSTATUS.badge = badge COUNT, see GetExpLevelCap)
+    pub const PW_FASHION: usize = 0x1BB9230;        // PlayerWork::get_playerFashion() : int
+    pub const PW_TUREWALK_IDX: usize = 0x1BBF960;   // PlayerWork::get_TureWalkMemberIndex() : int (follow-Pokemon party index)
+    pub const PW_IS_BATTLING: usize = 0x1BB98A0;    // PlayerWork::get_isBattling() : bool
+    pub const ITEM_ADD: usize = 0x21016C0;          // ItemWork::AddItem(int itemno, int num) : int
+    pub const ITEM_IS_ADD: usize = 0x2101820;       // ItemWork::IsAddItem(int itemno, int num) : bool (bounds-checked list -> we pre-check 1..=1822)
+    pub const CP_MONSNO: usize = 0x23A7440;         // CoreParam::GetMonsNo()
+    pub const CP_FORMNO: usize = 0x23A7450;         // CoreParam::GetFormNo() : ushort
+    pub const CP_LEVEL: usize = 0x23A7040;          // CoreParam::GetLevel() : uint
+    pub const CP_HP: usize = 0x23A6B80;             // CoreParam::GetHp() : uint
+    pub const CP_MAXHP: usize = 0x23A6830;          // CoreParam::GetMaxHp() : uint
+    pub const CP_IS_RARE: usize = 0x23AD6D0;        // CoreParam::IsRare() : bool
+    pub const CP_ITEM: usize = 0x23AC830;           // CoreParam::GetItem() : ushort
+    pub const CP_IS_EGG: usize = 0x23AC540;         // CoreParam::IsEgg(EggCheckType) : bool  (BOTH_EGG = 2)
+    pub const CP_IS_NULL: usize = 0x23AFB80;        // CoreParam::IsNull() : bool
+    pub const CP_PERSONAL_RND: usize = 0x23AD860;   // CoreParam::GetPersonalRnd() : uint (core data u32 @0, unencrypted)
+    pub const ACC_SERIALIZE_FULL: usize = 0x269FC70;   // Accessor::Serialize_FullData(void* buffer)   (344 bytes, encoded form)
+    pub const ACC_DESERIALIZE_FULL: usize = 0x269FD50; // Accessor::Deserialize_FullData(void* data)  (344 bytes, re-validates + re-encodes)
+    pub const BE_SET_POSITION_DIRECT: usize = 0x205AC60; // BaseEntity::SetPositionDirect(Vector3)
+}
+pub mod off3 {
+    pub const PARTY_MEMBERS: usize = 0x10; // PokeParty.m_member : PokemonParam[]
+    pub const PARTY_COUNT: usize = 0x18;   // PokeParty.m_memberCount : uint
+    pub const CP_ACCESSOR: usize = 0x20;   // CoreParam.m_accessor
+    pub const ARRAY_DATA: usize = 0x20;    // Il2CppArray first element
+}
+pub const FULL_SIZE: usize = 344; // Accessor.FULL_SERIALIZE_DATA_SIZE / PokemonParam.DATASIZE
+pub const MONEY_MAX: i32 = 999_999;
+pub const ITEM_MAX: i32 = 1822;   // ItemNo.DATA_MAX = 1823
+
+type S0<R> = extern "C" fn(*const u8) -> R;
+type I0<R> = extern "C" fn(Ptr, *const u8) -> R;
+pub unsafe fn party() -> Ptr { fp::<S0<Ptr>>(rva3::PW_GET_PARTY)(NULL) }
+pub unsafe fn money() -> i32 { fp::<S0<i32>>(rva3::PW_GET_MONEY)(NULL) }
+pub unsafe fn set_money(v: i32) { fp::<extern "C" fn(i32, *const u8)>(rva3::PW_SET_MONEY)(v.clamp(0, MONEY_MAX), NULL) }
+pub unsafe fn badges() -> u8 { fp::<S0<u8>>(rva3::PW_GET_BADGE)(NULL) }
+pub unsafe fn fashion() -> i32 { fp::<S0<i32>>(rva3::PW_FASHION)(NULL) }
+pub unsafe fn follow_index() -> i32 { fp::<S0<i32>>(rva3::PW_TUREWALK_IDX)(NULL) }
+pub unsafe fn is_battling() -> bool { fp::<S0<bool>>(rva3::PW_IS_BATTLING)(NULL) }
+pub unsafe fn item_can_add(item: i32, num: i32) -> bool {
+    (1..=ITEM_MAX).contains(&item) && num > 0 && fp::<extern "C" fn(i32, i32, *const u8) -> bool>(rva3::ITEM_IS_ADD)(item, num, NULL)
+}
+pub unsafe fn item_add(item: i32, num: i32) -> i32 { fp::<extern "C" fn(i32, i32, *const u8) -> i32>(rva3::ITEM_ADD)(item, num, NULL) }
+
+/// PokemonParam* at party index, or null (bounds-checked against m_memberCount and the array length).
+pub unsafe fn party_member(party: Ptr, idx: usize) -> Ptr {
+    if party.is_null() || idx >= 6 { return core::ptr::null_mut(); }
+    let count: u32 = rd(party, off3::PARTY_COUNT);
+    let arr: Ptr = rd(party, off3::PARTY_MEMBERS);
+    if arr.is_null() || idx as u32 >= count { return core::ptr::null_mut(); }
+    let len: usize = rd(arr, off::ARRAY_LEN);
+    if idx >= len { return core::ptr::null_mut(); }
+    rd::<Ptr>(arr, off3::ARRAY_DATA + idx * 8)
+}
+pub unsafe fn cp_is_null(p: Ptr) -> bool { p.is_null() || rd::<Ptr>(p, off3::CP_ACCESSOR).is_null() || fp::<I0<bool>>(rva3::CP_IS_NULL)(p, NULL) }
+pub unsafe fn cp_monsno(p: Ptr) -> i32 { fp::<I0<i32>>(rva3::CP_MONSNO)(p, NULL) }
+pub unsafe fn cp_formno(p: Ptr) -> u16 { fp::<I0<u16>>(rva3::CP_FORMNO)(p, NULL) }
+pub unsafe fn cp_level(p: Ptr) -> u32 { fp::<I0<u32>>(rva3::CP_LEVEL)(p, NULL) }
+pub unsafe fn cp_hp(p: Ptr) -> u32 { fp::<I0<u32>>(rva3::CP_HP)(p, NULL) }
+pub unsafe fn cp_maxhp(p: Ptr) -> u32 { fp::<I0<u32>>(rva3::CP_MAXHP)(p, NULL) }
+pub unsafe fn cp_rare(p: Ptr) -> bool { fp::<I0<bool>>(rva3::CP_IS_RARE)(p, NULL) }
+pub unsafe fn cp_item(p: Ptr) -> u16 { fp::<I0<u16>>(rva3::CP_ITEM)(p, NULL) }
+pub unsafe fn cp_egg(p: Ptr) -> bool { fp::<extern "C" fn(Ptr, i32, *const u8) -> bool>(rva3::CP_IS_EGG)(p, 2, NULL) }
+pub unsafe fn cp_pid(p: Ptr) -> u32 { fp::<I0<u32>>(rva3::CP_PERSONAL_RND)(p, NULL) }
+/// Copies the 344-byte encoded party form (core 328 + calc 16) into buf. Does not allocate.
+pub unsafe fn cp_serialize(p: Ptr, buf: &mut [u8; FULL_SIZE]) -> bool {
+    let acc: Ptr = rd(p, off3::CP_ACCESSOR);
+    if acc.is_null() { return false; }
+    fp::<extern "C" fn(Ptr, *mut u8, *const u8)>(rva3::ACC_SERIALIZE_FULL)(acc, buf.as_mut_ptr(), NULL); true
+}
+/// Overwrites the Pokemon in place from a 344-byte encoded buffer (same managed object, no allocation).
+pub unsafe fn cp_deserialize(p: Ptr, buf: &[u8; FULL_SIZE]) -> bool {
+    let acc: Ptr = rd(p, off3::CP_ACCESSOR);
+    if acc.is_null() { return false; }
+    fp::<extern "C" fn(Ptr, *const u8, *const u8)>(rva3::ACC_DESERIALIZE_FULL)(acc, buf.as_ptr(), NULL); true
+}
+pub unsafe fn set_position_direct(ent: Ptr, v: V3) { if alive(ent) { fp::<extern "C" fn(Ptr, V3, *const u8)>(rva3::BE_SET_POSITION_DIRECT)(ent, v, NULL) } }

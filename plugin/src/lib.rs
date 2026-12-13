@@ -1,9 +1,10 @@
 //! BDSP overworld co-op plugin (Skyline), Build ID F87FC6075104EC4D9642A4AA6BB22216.
-//! v0.2: syncs local player state through the relay and renders peers in the same zone.
+//! v0.3: syncs local player state, party/status, gifts, trades and same-zone warp through the relay; renders peers in the same zone.
 #![feature(proc_macro_hygiene)]
 
 mod game;
 mod net;
+mod coop;
 mod remote;
 
 use game::{rva, Ptr};
@@ -14,6 +15,7 @@ unsafe fn fpe_on_update(this: Ptr, dt: f32, method: *const u8) {
     call_original!(this, dt, method);
     if this.is_null() || this != game::active_field_player() { return; }
     remote::local_tick(this, dt);
+    coop::tick(this, game::zone_id());
 }
 
 #[skyline::hook(offset = rva::FPE_ON_LATE_UPDATE)]
@@ -48,8 +50,8 @@ unsafe fn fm_encount_start(this: Ptr, kind: i32, tr1: i32, tr2: i32, method: *co
 
 #[skyline::main(name = "bdsp_coop")]
 pub fn main() {
-    println!("[bdsp_coop] v0.2 loading (BDSP build F87FC607)");
-    *net::SHARED.lock().unwrap() = Some(net::Shared { local: None, remotes: std::collections::HashMap::new(), my_slot: 0xFF });
+    println!("[bdsp_coop] v0.3 loading (BDSP build F87FC607)");
+    *net::SHARED.lock().unwrap() = Some(net::Shared::new());
     skyline::install_hooks!(fpe_on_update, fpe_on_late_update, fc_unload_field, fm_on_scene_change, fm_on_zone_change, fm_encount_start);
     match net::load_config() {
         Some(cfg) => {

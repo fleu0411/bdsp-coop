@@ -1,4 +1,4 @@
-# BDSP Co-op Mod — Design & Status (v0.1 prototype)
+# BDSP Co-op Mod — Design & Status (now v0.3; v0.1/v0.2 notes kept below)
 
 Target: Pokémon Brilliant Diamond, exefs/main Build ID F87FC6075104EC4D9642A4AA6BB22216 (Ryujinx log reports display version 1.0.0 for Connor's install; all RVAs below are tied to this Build ID, not the version label). Title ID 0100000011D90000.
 
@@ -101,3 +101,62 @@ Animation: the sender transmits its AnimationPlayer.currentIndex (_animationPlay
 
 ## Build/test
 cargo skyline build --release: 0 warnings, 0 errors. libbdsp_coop.nro is 221 KB (NRO0). Python: 9/9 tests (relay + GUI install/validation + threaded host server).
+
+
+---
+# v0.3 update — live party sync, Soul-Link, gifting, built-in trading, warp-to-brother
+
+All RVAs below were looked up in /workspace/bdsp-randomizer/work/dump/dump.cs for Build ID F87FC6075104EC4D9642A4AA6BB22216, and their ABI/field use was confirmed by disassembling main_text.bin (capstone). No il2cpp_* exports are used. Nothing is allocated on the managed heap. Every call runs on the Unity main thread from inside the real player's FieldPlayerEntity::OnUpdate.
+
+## Newly verified RVAs / offsets
+| What | RVA / offset | Verified detail |
+|---|---|---|
+| PlayerWork::get_playerParty() (static) | 0x1BB7340 | returns PlayerWork instance +0x698 (_playerParty) |
+| PlayerWork::GetMoney() / SetMoney(int) | 0x1BBA490 / 0x1BBA430 | instance +0xEC = SaveData(+0x18).playerData(+0x90).mystatus(+0x38).gold(+0xC). SetMoney is a plain store with **no clamp**, so the plugin clamps to 0..999999. There is **no AddMoney** in this build. |
+| PlayerWork::get_badge() | 0x1BB9F80 | instance +0xF2 = MYSTATUS.badge. It is the badge **count**: Battle.Logic.Setup::GetExpLevelCap does "if badge >= 8 then 100". |
+| PlayerWork::get_playerFashion() / get_playerSex() | 0x1BB9230 / 0x1BB9090 | |
+| PlayerWork::get_TureWalkMemberIndex() | 0x1BBF960 | party index of the walking (follow) Pokémon, MYSTATUS.turewalkMemberIndex |
+| PlayerWork::get_isBattling() | 0x1BB98A0 | gift, trade and warp are refused while it is true |
+| ItemWork::AddItem(int itemno, int num) | 0x21016C0 | static: w0, w1, x2 = MethodInfo |
+| ItemWork::IsAddItem(int, int) | 0x2101820 | indexes a bounds-checked item list; out of range would throw, so itemno is pre-checked against 1..1822 (ItemNo.DATA_MAX = 1823) |
+| ItemWork::SubItem | 0x2101770 | verified, not used (gifts are free) |
+| PokeParty fields | m_member +0x10 (PokemonParam[]), m_memberCount +0x18 | GetMemberPointer 0x23B8840 confirms array data at +0x20 and bounds at +0x18 |
+| CoreParam fields | m_coreData +0x10, m_calcData +0x18, m_accessor +0x20 | DATASIZE 328; PokemonParam.DATASIZE 344 |
+| CoreParam::GetMonsNo / GetFormNo | 0x23A7440 / 0x23A7450 | thin accessor tail calls (x0 = this) |
+| CoreParam::GetLevel / GetHp / GetMaxHp | 0x23A7040 / 0x23A6B80 / 0x23A6830 | |
+| CoreParam::IsRare / GetItem / IsNull | 0x23AD6D0 / 0x23AC830 / 0x23AFB80 | |
+| CoreParam::IsEgg(EggCheckType) | 0x23AC540 | w1 = 2 (BOTH_EGG) |
+| CoreParam::GetPersonalRnd() | 0x23AD860 | u32 at core data +0 (unencrypted header). Used as the stable per-Pokémon id (pid). |
+| Accessor::Serialize_FullData(void*) | 0x269FC70 | x2 = buf+0x148, then Serialize(core, calc): copies m_pCoreData 0x148 bytes and m_pCalcData 0x10 bytes (encoded form). It ends and restores fast mode itself. |
+| Accessor::Deserialize_FullData(void*) | 0x269FD50 | Deserialize: MemCpy 0x148 bytes into m_pCoreData and 0x10 bytes into m_pCalcData, sets isEncoded = 1 and isFastMode = 0, then DecodeAndCheckIllegalWrite + UpdateChecksumAndEncode. This is an **in-place** overwrite of an existing party PokemonParam, so no allocation is needed. |
+| Accessor.AccessState | isEncoded +0x20, isFastMode +0x21 | |
+| BaseEntity::SetPositionDirect(Vector3) | 0x205AC60 | Transform::set_position(this+0x50, s0..s2), then the read-back is stored in +0x38 and +0x28 (worldPosition) |
+Also checked but **not used**: PokeParty::ReplaceMember 0x23B91F0 (needs a new managed PokemonParam, which would mean allocation), PokemonParam::Serialize_Full/Deserialize_Full(byte[]) 0x23B8490/0x23B84B0 (need a managed byte[]), FieldManager::UI_onWazaFly(ZoneID,int) 0x1CE90D0, PlayerWork::SetWarpSorawotobu 0x1BB8EC0 and SetTransitionZone 0x1BB8500 (cross-zone warp candidates).
+
+## Protocol v2
+The header is unchanged (16 bytes, ver = 2; the relay still accepts v1). Relay-originated commands use sender slot 0xFE, and the plugin only accepts GIFT, TRADE_REQ, TRADE_COMMIT and WARP from slot 0xFE. Companion clients say HELLO with role byte = 1 and get slots 0x80 and up. The full byte layout is in the relay/relay_server.py docstring:
+PARTY(8, 98 B: count, follow_idx, 6×{species u16, form u16, level u8, flags u8 [1 present, 2 shiny, 4 egg, 8 fainted], item u16, hp u16, maxhp u16, pid u32}), STATUS(9, 24 B: money, badges, sex, fashion, flags, zone, xyz), GIFT(10)/GIFT_ACK(11) 12 B, TRADE_REQ(12) 12 B, TRADE_DATA(13) 356 B (12-byte head + 344-byte PokemonParam), TRADE_COMMIT(14) 356 B, TRADE_ACK(15) 12 B, WARP(16) 20 B, WARP_ACK(17) 8 B, JSON(20) (companion ↔ relay only).
+Status codes: 0 ok, 1 not ready, 2 invalid, 3 bag full, 4 mismatch, 5 other zone.
+The plugin sends PARTY and STATUS when they change, plus every 2 s. They are snapshotted on the main thread every 1 s, and never during battle.
+
+## Features
+1. **Live dashboard** (BDSPCoop.exe → Live Co-op): both teams (species, level, HP bar, shiny in gold, fainted in red, held item id), badges, money and zone name (C/T/R zone codes are mapped to friendly names; other zones show their internal code). The **activity feed** reports catches, shinies, hatches, evolutions, faints, badges, zone changes, gifts, trades and warps. Event detection runs in relay/coop_logic.py by diffing pids.
+2. **Soul-Link** tab: the first new catch per zone for each player is paired automatically. You can also pair or unpair by hand. Pairs are saved to %USERPROFILE%\BDSPCoop\soul_link.json. When a linked Pokémon faints, the feed shows a "SOUL-LINK BROKEN" alert that names its partner.
+3. **Gifts**: money (1–999999, clamped so the total stays at or below 999999) or items (15 common items or any ID from 1 to 1822, quantity 1–999). The relay validates the gift and the receiving plugin checks IsAddItem first, then runs AddItem, or reads and writes money. The receiver answers with GIFT_ACK. Gifts are **free**: nothing is deducted from the sender. They are not retransmitted, so a lost UDP packet shows up as a missing receipt rather than a duplicate gift.
+4. **Trading**: each player picks a slot and clicks Lock Offer, then both click Confirm. The relay then:
+   1. Sends TRADE_REQ to both games (with the pid it expects). The plugin serializes the slot with Serialize_FullData.
+   2. Checks the TRADE_DATA status, pid, species and data[0..4] == pid.
+   3. Writes **both 344-byte .pb8 backups plus JSON metadata** to %USERPROFILE%\BDSPCoop\trade_backups (only on the host PC).
+   4. Sends TRADE_COMMIT to each game with the peer's bytes. The plugin re-checks that the slot still holds the offered pid, runs Deserialize_FullData and answers TRADE_ACK with the new pid.
+   The trade is done once both new pids match. Commits are retried every 2 s, and an "already applied" answer (status 4 with the right pid) counts as an ack. **Rollback:** if a player disconnects or the 20 s timeout passes, any side that already received the peer's Pokémon gets its original bytes written back. If something fails before commit, nothing is changed.
+5. **Warp to brother**: a **same-zone** teleport only, using BaseEntity::SetPositionDirect to the brother's last STATE position. The plugin refuses it in another zone (status 5), in battle, or on the bike. **Cross-zone warp is not shipped.** The only verified entry points (FieldManager::UI_onWazaFly and PlayerWork::SetWarpSorawotobu/SetTransitionZone) depend on fly-menu and zone-transition state that has not been boot-tested, so calling them blindly could soft-lock or crash.
+6. **Follow Pokémon and appearance**: STATUS carries sex and fashion, and PARTY carries follow_idx (get_TureWalkMemberIndex), which the dashboard shows. **Not rendered in-world.** The follow Pokémon is a FieldPokemonEntity whose model is loaded asynchronously per species, and per-player trainer models also need async asset loads with managed strings and delegates. That is impossible without the unexported il2cpp API. So the remote avatar still uses your own model (as in v0.2).
+ini switches (all default 1): render, gifts, trades, warp.
+
+## Live co-op battles
+Not started (planned after v0.3 is boot-tested).
+
+## Status: what is tested and how
+- cargo skyline build --release: **0 errors, 0 warnings**. libbdsp_coop.nro is 249,856 bytes (NRO0) and is copied to helper/payload/.
+- pytest: **28/28 pass** under xvfb. That covers relay v2 (hello and companion slots, v1 compatibility, state, party and status forwarding, late-companion snapshot, gift send/validate/ack, warp, spoof rejection), trading (atomic handshake with backups, rollback on disconnect, mismatch abort, commit retry, timeout rollback, offer validation), feed logic (catch, shiny, faint, badge, zone), Soul-Link (auto-pair, persistence, faint alert, manual pair and unpair), a real-UDP loopback companion client, and headless GUI tests (gift validation, party rows, summary, plus tabs and widget layout with a live refresh).
+- **Not boot-tested on Ryujinx yet.** In particular these need a real run: party getters on the field thread, Deserialize_FullData on a live party slot (watch for a "bad egg" result, and check the summary screen after a trade), AddItem with the bag UI closed, and SetPositionDirect on the local player (grid and collision re-sync). Trade evolutions do not fire (no evolve-demo trigger), and the Pokédex is not updated for received Pokémon.
